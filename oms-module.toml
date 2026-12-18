@@ -1,0 +1,27 @@
+manifest_schema_version = "0.1.0"
+module_id = "oms/observer-observational"
+publisher_id = "oms-dev"
+module_package_version = "0.1.0"
+rust_sdk_version = "0.1.0"
+target_triple = "x86_64-unknown-linux-gnu"
+transport = "static_rust"
+trust_class = "trusted_static"
+description = "Pure-Rust Observational trajectory observer (deterministic OS-username masking, RFC 9562 UUIDv8 content-addressed ItemSpec, bounded non-blocking WebSocket outbox with ack/replay and explicit loss accounting)"
+
+[[interfaces]]
+slot = "memory"
+version_range = "^0.1.0"
+protocol_range = "^0.1.0"
+negotiated_features = [
+    "trajectory_observer",
+    "username_masking",
+    "uuidv8_content_addressing",
+    "bounded_outbox_loss_accounting",
+    "ws_ack_replay",
+]
+
+[[interfaces.capabilities]]
+cap = "network_connect"
+origin = "wss://observational.local"
+protocol = "wss"
+redirect_policy = { mode = "deny_all" }

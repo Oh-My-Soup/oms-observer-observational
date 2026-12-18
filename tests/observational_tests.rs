@@ -1,0 +1,483 @@
+//! Comprehensive verification suite for `oms-observer-observational`
+//! (RFC-0001 v5 §4.4 Slot 2, §7 Phase 2).
+
+use futures_util::{SinkExt, StreamExt};
+use oms_contracts::{
+    CapabilitySpec, ModuleManifest, NetworkProtocol, SessionId, TrajectoryEvent, TurnId,
+};
+use oms_observer_observational::{
+    canonical_json, content_addressed_item_id, derive_placeholder, uuidv8_from_sha256,
+    ClientFrame, ItemKind, ItemSpec, ObservationalObserver, ObserverConfig, ServerFrame,
+    UsernameMasker,
+};
+use oms_sdk::TrajectoryObserver;
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::net::TcpListener;
+use tokio::sync::Mutex;
+use tokio_tungstenite::tungstenite::Message;
+use uuid::{Uuid, Variant};
+
+fn make_event(event_id: u64, category: &str, payload: Value) -> TrajectoryEvent {
+    TrajectoryEvent {
+        event_id,
+        session_id: SessionId::new(42),
+        turn_id: Some(TurnId::new(event_id)),
+        category: category.to_owned(),
+        redacted_payload_json: payload,
+        timestamp_unix_ms: 1_750_000_000_000 + event_id * 1_000,
+    }
+}
+
+/// Test 1: Deterministic 3-word username masking across nested JSON strings & object keys
+/// (including home paths like `/home/<user>/...` and mixed-case variants).
+#[test]
+fn test_1_deterministic_username_masking_nested_json_and_keys() {
+    let p1 = derive_placeholder("alice");
+    let p2 = derive_placeholder("alice");
+    assert_eq!(p1, p2, "placeholder derivation must be deterministic");
+    let parts: Vec<&str> = p1.split('-').collect();
+    assert_eq!(parts.len(), 3, "placeholder must be 3 hyphenated words: {p1}");
+    assert_eq!(
+        parts.iter().collect::<HashSet<_>>().len(),
+        3,
+        "all 3 placeholder words must be distinct: {p1}"
+    );
+    assert!(
+        !p1.to_lowercase().contains("alice"),
+        "placeholder must never contain the username"
+    );
+
+    let masker = UsernameMasker::new("alice");
+    assert_eq!(masker.placeholder(), p1);
+
+    let input = json!({
+        "cwd": "/home/alice/projects/oms-next",
+        "mac_path": "/Users/ALICE/Documents/notes.md",
+        "alice_workspace": {
+            "owner": "Alice",
+            "files": [
+                "/home/alice/.config/oms/settings.toml",
+                {"alice_key": "authored by alice in /home/alice/repo"}
+            ],
+            "count": 7,
+            "ok": true,
+            "empty": null
+        }
+    });
+
+    let masked = masker.mask_json(&input);
+    let wire_json = serde_json::to_string(&masked).expect("valid JSON serialization");
+
+    // Raw username must not appear anywhere (any casing) in serialized JSON!
+    assert!(
+        !wire_json.to_lowercase().contains("alice"),
+        "raw username leaked into masked JSON: {wire_json}"
+    );
+
+    // Structure & non-string primitives must be completely preserved.
+    let expected_cwd = format!("/home/{p1}/projects/oms-next");
+    let expected_mac = format!("/Users/{p1}/Documents/notes.md");
+    let expected_ws_key = format!("{p1}_workspace");
+    let expected_inner_key = format!("{p1}_key");
+
+    assert_eq!(masked["cwd"], Value::String(expected_cwd));
+    assert_eq!(masked["mac_path"], Value::String(expected_mac));
+    assert_eq!(masked[&expected_ws_key]["owner"], Value::String(p1.clone()));
+    assert_eq!(masked[&expected_ws_key]["count"], json!(7));
+    assert_eq!(masked[&expected_ws_key]["ok"], json!(true));
+    assert_eq!(masked[&expected_ws_key]["empty"], Value::Null);
+    assert_eq!(
+        masked[&expected_ws_key]["files"][0],
+        Value::String(format!("/home/{p1}/.config/oms/settings.toml"))
+    );
+    assert_eq!(
+        masked[&expected_ws_key]["files"][1][&expected_inner_key],
+        Value::String(format!("authored by {p1} in /home/{p1}/repo"))
+    );
+
+    // Serialized JSON masking helper also preserves valid JSON even with tricky usernames.
+    let raw_str = serde_json::to_string(&input).unwrap();
+    let masked_str = masker.mask_json_str(&raw_str).expect("valid masked JSON string");
+    let reparsed: Value = serde_json::from_str(&masked_str).expect("must remain valid JSON");
+    assert_eq!(reparsed, masked);
+}
+
+/// Test 2: RFC 9562 UUIDv8 bit-level version (`8`) & variant (`0b10` / RFC 4122) compliance
+/// + content-addressed determinism independent of JSON key order.
+#[test]
+fn test_2_rfc9562_uuidv8_compliance_and_content_addressing() {
+    let raw_id = uuidv8_from_sha256(b"oms-observational-test-vector");
+    let bytes = raw_id.as_bytes();
+
+    // Bit-level RFC 9562 verification:
+    // Octet 6 high nibble MUST be 0b1000 (version 8).
+    assert_eq!(
+        bytes[6] >> 4,
+        8,
+        "UUIDv8 version nibble (octet 6 high 4 bits) must equal 8"
+    );
+    assert_eq!(raw_id.get_version_num(), 8);
+
+    // Octet 8 top 2 bits MUST be 0b10 (RFC 4122 / RFC 9562 variant).
+    assert_eq!(
+        bytes[8] >> 6,
+        0b10,
+        "UUIDv8 variant bits (octet 8 high 2 bits) must equal 0b10"
+    );
+    assert_eq!(raw_id.get_variant(), Variant::RFC4122);
+
+    // Content-addressed determinism regardless of JSON object key order!
+    let obj_a: Value = serde_json::from_str(r#"{"z":1,"a":{"d":true,"b":"hello"}}"#).unwrap();
+    let obj_b: Value = serde_json::from_str(r#"{"a":{"b":"hello","d":true},"z":1}"#).unwrap();
+    assert_eq!(canonical_json(&obj_a), canonical_json(&obj_b));
+
+    let id_a = content_addressed_item_id(ItemKind::Message, &obj_a);
+    let id_b = content_addressed_item_id(ItemKind::Message, &obj_b);
+    assert_eq!(id_a, id_b, "identical (kind, content) must produce identical UUIDv8");
+    assert_eq!(id_a.get_version_num(), 8);
+    assert_eq!(id_a.get_variant(), Variant::RFC4122);
+
+    // Different kind OR different content produces a distinct UUIDv8.
+    let id_other_kind = content_addressed_item_id(ItemKind::ToolCall, &obj_a);
+    assert_ne!(id_a, id_other_kind);
+
+    let obj_c = json!({"z": 2, "a": {"b": "hello", "d": true}});
+    let id_other_content = content_addressed_item_id(ItemKind::Message, &obj_c);
+    assert_ne!(id_a, id_other_content);
+
+    // ItemSpec::from_trajectory_event scrubs username before deriving UUIDv8 & is deterministic.
+    let masker = UsernameMasker::new("alice");
+    let ev1 = make_event(1, "message", json!({"role": "user", "content": "check /home/alice/app"}));
+    let ev2 = make_event(99, "message", json!({"role": "user", "content": "check /home/alice/app"}));
+    let spec1 = ItemSpec::from_trajectory_event(&ev1, &masker);
+    let spec2 = ItemSpec::from_trajectory_event(&ev2, &masker);
+    assert_eq!(
+        spec1.id, spec2.id,
+        "identical masked content must deduplicate to the same UUIDv8 across event_ids"
+    );
+    assert_eq!(spec1.id.get_version_num(), 8);
+    assert_eq!(spec1.id.get_variant(), Variant::RFC4122);
+    assert!(!serde_json::to_string(&spec1).unwrap().to_lowercase().contains("alice"));
+}
+
+/// Test 3: Live `tokio-tungstenite` loopback WebSocket server proving:
+/// - `oms-module.toml` manifest validity with `NetworkConnect` capability
+/// - `welcome.knownItemIds` deduplication
+/// - username masking on the wire
+/// - cumulative `ack` draining outbox
+/// - disconnect + reconnect automatically replaying unacked frames
+/// - offline overflow dropping frames cleanly while incrementing `dropped_overflow`
+///   without EVER blocking `observe()`.
+#[tokio::test]
+async fn test_3_live_ws_dedup_masking_ack_reconnect_replay_and_offline_overflow() {
+    // 0. Validate oms-module.toml parses cleanly with NetworkConnect capability.
+    let manifest =
+        ModuleManifest::from_toml_str(include_str!("../oms-module.toml")).expect("valid manifest");
+    assert_eq!(manifest.module_id.as_str(), "oms/observer-observational");
+    assert!(manifest.interfaces[0].capabilities.iter().any(|c| matches!(
+        c,
+        CapabilitySpec::NetworkConnect {
+            protocol: NetworkProtocol::Wss,
+            ..
+        }
+    )));
+
+    let username = "secretuser";
+    let masker = UsernameMasker::new(username);
+    let expected_placeholder = masker.placeholder().to_owned();
+
+    // Prepare 4 trajectory events:
+    // - ev_known: already known by server via `welcome.knownItemIds` -> MUST be deduped!
+    // - ev_1: sent on conn #1 and immediately acked!
+    // - ev_2: sent on conn #1, NOT acked before forced disconnect -> MUST be replayed on conn #2!
+    // - ev_3: observed while/after reconnecting -> delivered & cumulatively acked on conn #2!
+    let ev_known = make_event(
+        1,
+        "message",
+        json!({"role": "user", "content": "already stored from /home/secretuser/prev"}),
+    );
+    let known_item_id = ItemSpec::from_trajectory_event(&ev_known, &masker).id;
+
+    let ev_1 = make_event(
+        2,
+        "message",
+        json!({"role": "user", "content": "first live event at /home/secretuser/repo"}),
+    );
+    let ev_1_id = ItemSpec::from_trajectory_event(&ev_1, &masker).id;
+
+    let ev_2 = make_event(
+        3,
+        "tool_call",
+        json!({"name": "read_file", "arguments": {"path": "/home/secretuser/Cargo.toml"}}),
+    );
+    let ev_2_id = ItemSpec::from_trajectory_event(&ev_2, &masker).id;
+
+    let ev_3 = make_event(
+        4,
+        "tool_result",
+        json!({"toolName": "read_file", "content": "loaded /home/secretuser/Cargo.toml"}),
+    );
+    let ev_3_id = ItemSpec::from_trajectory_event(&ev_3, &masker).id;
+
+    // Bind ephemeral loopback WS server.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
+    let addr = listener.local_addr().unwrap();
+    let ws_url = format!("ws://{addr}");
+
+    #[derive(Default)]
+    struct ServerLog {
+        conn_count: usize,
+        raw_wire_messages: Vec<String>,
+        conn1_items: Vec<(u64, Uuid)>,
+        conn2_items: Vec<(u64, Uuid)>,
+    }
+    let server_log = Arc::new(Mutex::new(ServerLog::default()));
+    let server_log_task = Arc::clone(&server_log);
+    let conn1_dropped = Arc::new(tokio::sync::Notify::new());
+    let conn1_dropped_task = Arc::clone(&conn1_dropped);
+
+    let server_handle = tokio::spawn(async move {
+        // --- Connection #1: welcome(known_item_id) -> ack seq 1 -> receive unacked ev_2 -> DROP! ---
+        {
+            let (tcp, _) = listener.accept().await.expect("accept conn #1");
+            let mut ws = tokio_tungstenite::accept_async(tcp)
+                .await
+                .expect("ws handshake #1");
+            server_log_task.lock().await.conn_count += 1;
+
+            // Expect Hello
+            let hello_msg = ws.next().await.expect("hello frame #1").expect("ws ok");
+            let hello_text = hello_msg.into_text().expect("text frame");
+            let parsed_hello: ClientFrame = serde_json::from_str(&hello_text).expect("valid hello");
+            assert!(matches!(parsed_hello, ClientFrame::Hello { .. }));
+
+            // Send Welcome advertising `known_item_id`
+            let welcome = ServerFrame::Welcome {
+                session_id: Some("server-sess-1".to_owned()),
+                known_item_ids: vec![known_item_id],
+            };
+            ws.send(Message::Text(serde_json::to_string(&welcome).unwrap().into()))
+                .await
+                .expect("send welcome #1");
+
+            // Receive ev_1 and ACK it, then receive ev_2 and DROP connection WITHOUT acking ev_2!
+            let mut received_on_1 = 0_usize;
+            while let Some(Ok(msg)) = ws.next().await {
+                if let Message::Text(text) = msg {
+                    let raw = text.to_string();
+                    server_log_task.lock().await.raw_wire_messages.push(raw.clone());
+                    if let Ok(ClientFrame::Item { seq, item }) = serde_json::from_str(&raw) {
+                        server_log_task.lock().await.conn1_items.push((seq, item.id));
+                        received_on_1 += 1;
+                        if received_on_1 == 1 {
+                            // Ack ONLY the first frame!
+                            let ack = ServerFrame::Ack { seq };
+                            ws.send(Message::Text(serde_json::to_string(&ack).unwrap().into()))
+                                .await
+                                .expect("send ack 1");
+                        } else if received_on_1 == 2 {
+                            // Force abrupt disconnect WITHOUT acknowledging ev_2!
+                            drop(ws);
+                            conn1_dropped_task.notify_one();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // --- Connection #2: welcome(known_item_id) -> receive replayed ev_2 + ev_3 -> cumulative ACK! ---
+        {
+            let (tcp, _) = listener.accept().await.expect("accept conn #2");
+            let mut ws = tokio_tungstenite::accept_async(tcp)
+                .await
+                .expect("ws handshake #2");
+            server_log_task.lock().await.conn_count += 1;
+
+            let hello_msg = ws.next().await.expect("hello frame #2").expect("ws ok");
+            let hello_text = hello_msg.into_text().expect("text frame");
+            let parsed_hello: ClientFrame = serde_json::from_str(&hello_text).expect("valid hello");
+            assert!(matches!(parsed_hello, ClientFrame::Hello { .. }));
+
+            let welcome = ServerFrame::Welcome {
+                session_id: Some("server-sess-1".to_owned()),
+                known_item_ids: vec![known_item_id],
+            };
+            ws.send(Message::Text(serde_json::to_string(&welcome).unwrap().into()))
+                .await
+                .expect("send welcome #2");
+
+            let mut received_on_2 = 0_usize;
+            let mut max_seq = 0_u64;
+            while let Some(Ok(msg)) = ws.next().await {
+                if let Message::Text(text) = msg {
+                    let raw = text.to_string();
+                    server_log_task.lock().await.raw_wire_messages.push(raw.clone());
+                    if let Ok(ClientFrame::Item { seq, item }) = serde_json::from_str(&raw) {
+                        server_log_task.lock().await.conn2_items.push((seq, item.id));
+                        received_on_2 += 1;
+                        max_seq = max_seq.max(seq);
+                        if received_on_2 >= 2 {
+                            // Single cumulative ack drains BOTH replayed ev_2 AND new ev_3!
+                            let ack = ServerFrame::Ack { seq: max_seq };
+                            ws.send(Message::Text(serde_json::to_string(&ack).unwrap().into()))
+                                .await
+                                .expect("send cumulative ack");
+                            break;
+                        }
+                    }
+                }
+            }
+            // Wait briefly for polite close frame from client.
+            let _ = tokio::time::timeout(Duration::from_millis(500), ws.next()).await;
+        }
+    });
+
+    // Start observer client.
+    let observer = ObservationalObserver::start(ObserverConfig {
+        ws_url,
+        max_outbox_frames: 32,
+        username_to_mask: username.to_owned(),
+        initial_backoff_ms: 25,
+        max_backoff_ms: 100,
+    });
+    assert_eq!(observer.observer_id(), "oms/observer-observational");
+
+    // Enqueue ev_known (pruned/deduped by welcome) and ev_1 (acked on conn #1).
+    observer.observe(ev_known.clone()).await.expect("observe known");
+    observer.observe(ev_1).await.expect("observe ev_1");
+
+    // Wait for conn #1 to deliver welcome + ack ev_1 cleanly so ack(1) is deterministically
+    // processed before ev_2 triggers the forced disconnect (no TCP loopback close race!).
+    assert!(
+        observer.wait_drained(Duration::from_secs(5)).await,
+        "ev_1 must be acked and ev_known pruned on conn #1"
+    );
+
+    // Now send ev_2: server receives it on conn #1 and forcibly drops the socket WITHOUT acking!
+    observer.observe(ev_2).await.expect("observe ev_2");
+
+    // Wait for server to forcibly drop connection #1 after receiving unacked ev_2.
+    tokio::time::timeout(Duration::from_secs(5), conn1_dropped.notified())
+        .await
+        .expect("conn #1 must drop after receiving ev_2");
+
+    // Observe ev_known AGAIN (must be deduped immediately by knownItemIds) and ev_3 during reconnect!
+    observer.observe(ev_known).await.expect("observe known again");
+    observer.observe(ev_3).await.expect("observe ev_3");
+
+    // Wait for outbox to drain completely after reconnect + replay + cumulative ack!
+    let drained = observer.wait_drained(Duration::from_secs(5)).await;
+    assert!(drained, "outbox must drain cleanly after reconnect replay and cumulative ack");
+
+    observer.close(Duration::from_millis(200)).await;
+    tokio::time::timeout(Duration::from_secs(5), server_handle)
+        .await
+        .expect("server task finished")
+        .expect("server task ok");
+
+    // Verify all wire & metrics assertions!
+    let log = server_log.lock().await;
+    assert_eq!(log.conn_count, 2, "client must have connected twice (initial + reconnect)");
+
+    // 1. `welcome.knownItemIds` deduplication: `known_item_id` MUST NEVER appear on wire!
+    let all_ids_on_wire: Vec<Uuid> = log
+        .conn1_items
+        .iter()
+        .chain(log.conn2_items.iter())
+        .map(|(_, id)| *id)
+        .collect();
+    assert!(
+        !all_ids_on_wire.contains(&known_item_id),
+        "welcome.knownItemIds item must never be transmitted on wire"
+    );
+
+    // 2. Wire masking: raw username MUST NEVER appear in any raw WebSocket text frame!
+    assert!(!log.raw_wire_messages.is_empty());
+    for raw in &log.raw_wire_messages {
+        assert!(
+            !raw.to_lowercase().contains(username),
+            "raw username leaked onto WebSocket wire: {raw}"
+        );
+        assert!(
+            raw.contains(&expected_placeholder),
+            "masked wire frame must contain deterministic 3-word placeholder: {raw}"
+        );
+    }
+
+    // 3. Reconnect replay verification:
+    // Conn #1 saw [ev_1, ev_2]; Conn #2 replayed [ev_2] (same seq & UUIDv8!) and delivered [ev_3]!
+    assert_eq!(log.conn1_items.len(), 2);
+    assert_eq!(log.conn1_items[0].1, ev_1_id);
+    assert_eq!(log.conn1_items[1].1, ev_2_id);
+    let ev2_seq_conn1 = log.conn1_items[1].0;
+
+    assert_eq!(log.conn2_items.len(), 2);
+    assert_eq!(
+        log.conn2_items[0],
+        (ev2_seq_conn1, ev_2_id),
+        "reconnect must automatically replay unacked ev_2 with identical seq & UUIDv8"
+    );
+    assert_eq!(log.conn2_items[1].1, ev_3_id);
+
+    // 4. Atomic ObserverMetrics verification:
+    let snap = observer.metrics_snapshot();
+    assert_eq!(observer.outbox_len(), 0);
+    assert!(
+        snap.deduped_by_welcome >= 1,
+        "expected deduped_by_welcome >= 1, got {snap:?}"
+    );
+    assert!(
+        snap.reconnects >= 1,
+        "expected reconnects >= 1 after disconnect, got {snap:?}"
+    );
+    assert_eq!(snap.acked, 3, "all 3 non-known items must be acked: {snap:?}");
+    assert!(
+        snap.sent >= 4,
+        "ev_1 + ev_2 (conn1) + replayed ev_2 + ev_3 (conn2) >= 4 sends; got {snap:?}"
+    );
+    assert_eq!(snap.dropped_overflow, 0);
+
+    // --- 5. Offline Overflow Test: drops cleanly, increments dropped_overflow, NEVER blocks! ---
+    // Bind & drop a port so connections fail immediately (offline server).
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+
+    let offline = ObservationalObserver::start(ObserverConfig {
+        ws_url: format!("ws://{dead_addr}"),
+        max_outbox_frames: 4,
+        username_to_mask: username.to_owned(),
+        initial_backoff_ms: 500,
+        max_backoff_ms: 1_000,
+    });
+
+    let start = Instant::now();
+    for i in 0..20_u64 {
+        let ev = make_event(
+            100 + i,
+            "message",
+            json!({"role": "user", "content": format!("offline message #{i} for /home/{username}")}),
+        );
+        offline.observe(ev).await.expect("observe must never fail or block");
+    }
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(250),
+        "observe() must NEVER block the agent loop while offline (took {elapsed:?})"
+    );
+
+    let off_snap = offline.metrics_snapshot();
+    assert_eq!(off_snap.enqueued, 20);
+    assert_eq!(
+        off_snap.dropped_overflow, 16,
+        "20 events into max_outbox_frames=4 must drop 16 oldest frames: {off_snap:?}"
+    );
+    assert_eq!(offline.outbox_len(), 4);
+    assert_eq!(off_snap.acked, 0);
+
+    offline.shutdown();
+}
