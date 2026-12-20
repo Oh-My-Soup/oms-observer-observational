@@ -22,6 +22,12 @@ use uuid::Uuid;
 /// Wire protocol version matching `observational/src/shared/protocol.ts`.
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// Default maximum number of `known_item_ids` retained in memory before evicting oldest entries.
+pub const DEFAULT_MAX_KNOWN_ITEM_IDS: usize = 65_536;
+
+/// Default timeout waiting for the server `Welcome` handshake frame before triggering reconnect/backoff.
+pub const DEFAULT_WELCOME_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Configuration for [`ObservationalObserver`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObserverConfig {
@@ -135,10 +141,50 @@ struct QueuedFrame {
 }
 
 #[derive(Debug)]
+struct BoundedKnownIds {
+    order: VecDeque<Uuid>,
+    set: HashSet<Uuid>,
+    cap: usize,
+}
+
+impl BoundedKnownIds {
+    fn new(cap: usize) -> Self {
+        Self {
+            order: VecDeque::new(),
+            set: HashSet::new(),
+            cap,
+        }
+    }
+
+    fn contains(&self, id: &Uuid) -> bool {
+        self.set.contains(id)
+    }
+
+    fn len(&self) -> usize {
+        self.set.len()
+    }
+
+    fn insert(&mut self, id: Uuid) {
+        if self.cap == 0 {
+            return;
+        }
+        if !self.set.insert(id) {
+            return;
+        }
+        self.order.push_back(id);
+        while self.order.len() > self.cap {
+            if let Some(evicted) = self.order.pop_front() {
+                self.set.remove(&evicted);
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
 struct OutboxState {
     next_seq: u64,
     outbox: VecDeque<QueuedFrame>,
-    known_item_ids: HashSet<Uuid>,
+    known_item_ids: BoundedKnownIds,
     closed: bool,
 }
 
@@ -146,6 +192,7 @@ struct SharedState {
     config: ObserverConfig,
     overflow_policy: OverflowPolicy,
     session_id: String,
+    welcome_timeout: Duration,
     masker: UsernameMasker,
     metrics: ObserverMetrics,
     outbox: Mutex<OutboxState>,
@@ -188,17 +235,35 @@ impl ObservationalObserver {
         overflow_policy: OverflowPolicy,
         session_id: impl Into<String>,
     ) -> Self {
+        Self::start_with_limits(
+            config,
+            overflow_policy,
+            session_id,
+            DEFAULT_WELCOME_TIMEOUT,
+            DEFAULT_MAX_KNOWN_ITEM_IDS,
+        )
+    }
+
+    /// Start an [`ObservationalObserver`] with explicit `welcome_timeout` and `max_known_item_ids` bounds.
+    pub fn start_with_limits(
+        config: ObserverConfig,
+        overflow_policy: OverflowPolicy,
+        session_id: impl Into<String>,
+        welcome_timeout: Duration,
+        max_known_item_ids: usize,
+    ) -> Self {
         let masker = UsernameMasker::new(config.username_to_mask.clone());
         let shared = Arc::new(SharedState {
             config,
             overflow_policy,
             session_id: session_id.into(),
+            welcome_timeout: welcome_timeout.max(Duration::from_millis(1)),
             masker,
             metrics: ObserverMetrics::default(),
             outbox: Mutex::new(OutboxState {
                 next_seq: 1,
                 outbox: VecDeque::new(),
-                known_item_ids: HashSet::new(),
+                known_item_ids: BoundedKnownIds::new(max_known_item_ids),
                 closed: false,
             }),
             wake_tx: Notify::new(),
@@ -215,6 +280,15 @@ impl ObservationalObserver {
             shared,
             shutdown_tx,
         }
+    }
+
+    /// Current number of deduplicated `known_item_ids` retained in the bounded cache.
+    pub fn known_item_ids_len(&self) -> usize {
+        self.shared
+            .outbox
+            .lock()
+            .map(|g| g.known_item_ids.len())
+            .unwrap_or(0)
     }
 
     /// Borrow the atomic [`ObserverMetrics`] counters.
@@ -467,33 +541,49 @@ async fn run_ws_worker(shared: Arc<SharedState>, mut shutdown_rx: watch::Receive
             continue;
         }
 
-        // Wait for Welcome frame (pruning already-known items from outbox).
+        // Wait for Welcome frame within `welcome_timeout` (pruning already-known items from outbox).
+        // A silent or non-responsive server triggers reconnect/backoff instead of stalling forever.
         let mut welcomed = false;
-        while !welcomed {
-            let next_msg = tokio::select! {
-                msg = ws_rx.next() => msg,
-                _ = shutdown_rx.changed() => {
-                    let _ = ws_sink.send(Message::Close(None)).await;
-                    return;
-                }
-            };
-            match next_msg {
-                Some(Ok(Message::Text(text))) => {
-                    if let Ok(ServerFrame::Welcome { known_item_ids, .. }) =
-                        serde_json::from_str::<ServerFrame>(&text)
-                    {
-                        apply_welcome(&shared, known_item_ids);
-                        welcomed = true;
-                        backoff_attempt = 0;
+        let welcome_wait = tokio::time::timeout(shared.welcome_timeout, async {
+            while !welcomed {
+                let next_msg = tokio::select! {
+                    msg = ws_rx.next() => msg,
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            let _ = ws_sink.send(Message::Close(None)).await;
+                            return true;
+                        }
+                        continue;
                     }
-                }
-                Some(Ok(Message::Ping(payload))) => {
-                    if ws_sink.send(Message::Pong(payload)).await.is_err() {
-                        break;
+                };
+                match next_msg {
+                    Some(Ok(Message::Text(text))) => {
+                        if let Ok(ServerFrame::Welcome { known_item_ids, .. }) =
+                            serde_json::from_str::<ServerFrame>(&text)
+                        {
+                            apply_welcome(&shared, known_item_ids);
+                            welcomed = true;
+                            backoff_attempt = 0;
+                        }
                     }
+                    Some(Ok(Message::Ping(payload))) => {
+                        if ws_sink.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) => {}
+                    _ => break,
                 }
-                Some(Ok(Message::Pong(_))) => {}
-                _ => break,
+            }
+            false
+        })
+        .await;
+
+        match welcome_wait {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(_) => {
+                let _ = ws_sink.send(Message::Close(None)).await;
             }
         }
 

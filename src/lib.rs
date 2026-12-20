@@ -19,7 +19,7 @@ pub mod mask;
 pub use channel::{
     compute_jittered_backoff_ms, ClientFrame, ObservationalObserver, ObserveOutcome,
     ObserverConfig, ObserverMetrics, ObserverMetricsSnapshot, OverflowPolicy, ServerFrame,
-    PROTOCOL_VERSION,
+    DEFAULT_MAX_KNOWN_ITEM_IDS, DEFAULT_WELCOME_TIMEOUT, PROTOCOL_VERSION,
 };
 pub use items::{
     canonical_json, content_addressed_item_id, format_unix_ms_iso8601, uuidv8_from_sha256,

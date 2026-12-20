@@ -7,8 +7,9 @@ use oms_contracts::{
 };
 use oms_observer_observational::{
     canonical_json, content_addressed_item_id, derive_placeholder, uuidv8_from_sha256,
-    ClientFrame, ItemKind, ItemSpec, ObservationalObserver, ObserverConfig, ServerFrame,
-    UsernameMasker,
+    ClientFrame, ItemKind, ItemSpec, ObservationalObserver, ObserveOutcome, ObserverConfig,
+    OverflowPolicy, ServerFrame, UsernameMasker, DEFAULT_MAX_KNOWN_ITEM_IDS,
+    DEFAULT_WELCOME_TIMEOUT,
 };
 use oms_sdk::TrajectoryObserver;
 use serde_json::{json, Value};
@@ -480,4 +481,197 @@ async fn test_3_live_ws_dedup_masking_ack_reconnect_replay_and_offline_overflow(
     assert_eq!(off_snap.acked, 0);
 
     offline.shutdown();
+}
+
+/// Regression test M12a: `known_item_ids` is strictly bounded and evicts oldest entries first.
+#[tokio::test]
+async fn m12_bounded_known_item_ids_evicts_oldest_entries() {
+    assert_eq!(DEFAULT_MAX_KNOWN_ITEM_IDS, 65_536);
+    assert_eq!(DEFAULT_WELCOME_TIMEOUT, Duration::from_secs(15));
+
+    let masker = UsernameMasker::new("tester");
+    let events: Vec<TrajectoryEvent> = (0..10_u64)
+        .map(|i| {
+            make_event(
+                200 + i,
+                "message",
+                json!({"role": "user", "content": format!("bounded-known-item-{i}")}),
+            )
+        })
+        .collect();
+    let item_ids: Vec<Uuid> = events
+        .iter()
+        .map(|e| ItemSpec::from_trajectory_event(e, &masker).id)
+        .collect();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let welcome_ids = item_ids.clone();
+    let welcome_sent = Arc::new(tokio::sync::Notify::new());
+    let welcome_sent_task = Arc::clone(&welcome_sent);
+
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        let _ = ws.next().await; // Hello
+        let welcome = ServerFrame::Welcome {
+            session_id: Some("cap-test".to_owned()),
+            known_item_ids: welcome_ids,
+        };
+        ws.send(Message::Text(serde_json::to_string(&welcome).unwrap().into()))
+            .await
+            .unwrap();
+        welcome_sent_task.notify_one();
+        // Keep socket alive until client closes.
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Close(_) = msg {
+                break;
+            }
+        }
+    });
+
+    let observer = ObservationalObserver::start_with_limits(
+        ObserverConfig {
+            ws_url: format!("ws://{addr}"),
+            max_outbox_frames: 32,
+            username_to_mask: "tester".to_owned(),
+            initial_backoff_ms: 20,
+            max_backoff_ms: 100,
+        },
+        OverflowPolicy::DropOldest,
+        "cap-session",
+        Duration::from_secs(2),
+        4, // cap known_item_ids at 4!
+    );
+
+    tokio::time::timeout(Duration::from_secs(2), welcome_sent.notified())
+        .await
+        .expect("welcome sent");
+
+    // Wait briefly for client to process the Welcome frame.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while observer.known_item_ids_len() < 4 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        observer.known_item_ids_len(),
+        4,
+        "known_item_ids must stay bounded at cap=4"
+    );
+
+    // Newest 4 IDs (indices 6..10) MUST be retained and deduplicated!
+    for idx in 6..10 {
+        let outcome = observer.observe_non_blocking(events[idx].clone());
+        assert_eq!(
+            outcome,
+            ObserveOutcome::DedupedByWelcome {
+                item_id: item_ids[idx]
+            },
+            "recent item {idx} must still be in bounded known_item_ids"
+        );
+    }
+
+    // Oldest evicted IDs (indices 0..6) MUST NOT be deduped anymore!
+    let outcome_old = observer.observe_non_blocking(events[0].clone());
+    assert!(
+        matches!(outcome_old, ObserveOutcome::Enqueued { item_id, .. } if item_id == item_ids[0]),
+        "oldest evicted item 0 must enqueue instead of being retained forever; got {outcome_old:?}"
+    );
+
+    observer.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+}
+
+/// Regression test M12b: A silent server that never sends `Welcome` triggers `welcome_timeout`
+/// and reconnects with backoff instead of stalling indefinitely.
+#[tokio::test]
+async fn m12_silent_welcome_handshake_times_out_and_reconnects() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let conn_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let conn_counter_task = Arc::clone(&conn_counter);
+
+    let server = tokio::spawn(async move {
+        // Connection #1: accepts WS handshake, reads Hello, then stays SILENT (no Welcome!).
+        let (tcp1, _) = listener.accept().await.unwrap();
+        let mut ws1 = tokio_tungstenite::accept_async(tcp1).await.unwrap();
+        conn_counter_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = ws1.next().await; // consume Hello, send nothing!
+
+        // Keep ws1 open in background so the ONLY way client reconnects is via `welcome_timeout`!
+        let hold_ws1 = tokio::spawn(async move {
+            while let Some(Ok(_)) = ws1.next().await {}
+        });
+
+        // Connection #2: arrives AFTER client's welcome_timeout expires and reconnects!
+        let (tcp2, _) = listener.accept().await.unwrap();
+        let mut ws2 = tokio_tungstenite::accept_async(tcp2).await.unwrap();
+        conn_counter_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = ws2.next().await; // Hello
+        let welcome = ServerFrame::Welcome {
+            session_id: Some("recovered-sess".to_owned()),
+            known_item_ids: vec![],
+        };
+        ws2.send(Message::Text(serde_json::to_string(&welcome).unwrap().into()))
+            .await
+            .unwrap();
+
+        if let Some(Ok(Message::Text(text))) = ws2.next().await {
+            if let Ok(ClientFrame::Item { seq, .. }) = serde_json::from_str(&text) {
+                let ack = ServerFrame::Ack { seq };
+                ws2.send(Message::Text(serde_json::to_string(&ack).unwrap().into()))
+                    .await
+                    .unwrap();
+            }
+        }
+        hold_ws1.abort();
+    });
+
+    let observer = ObservationalObserver::start_with_limits(
+        ObserverConfig {
+            ws_url: format!("ws://{addr}"),
+            max_outbox_frames: 16,
+            username_to_mask: "tester".to_owned(),
+            initial_backoff_ms: 20,
+            max_backoff_ms: 60,
+        },
+        OverflowPolicy::DropOldest,
+        "welcome-timeout-session",
+        Duration::from_millis(80), // short welcome_timeout for fast test
+        DEFAULT_MAX_KNOWN_ITEM_IDS,
+    );
+
+    observer
+        .observe(make_event(
+            500,
+            "message",
+            json!({"role": "user", "content": "deliver after welcome timeout reconnect"}),
+        ))
+        .await
+        .unwrap();
+
+    // Must recover via welcome_timeout -> reconnect -> Welcome -> Ack well within 3 seconds!
+    assert!(
+        observer.wait_drained(Duration::from_secs(3)).await,
+        "observer stalled on silent Welcome handshake instead of timing out and reconnecting!"
+    );
+
+    let snap = observer.metrics_snapshot();
+    assert!(
+        snap.reconnects >= 1,
+        "expected reconnects >= 1 after welcome_timeout, got {snap:?}"
+    );
+    assert_eq!(snap.acked, 1);
+    assert_eq!(
+        conn_counter.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "server must have received 2 connections (silent #1 timed out -> healthy #2)"
+    );
+
+    observer.close(Duration::from_millis(100)).await;
+    tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .expect("server exited cleanly")
+        .unwrap();
 }
