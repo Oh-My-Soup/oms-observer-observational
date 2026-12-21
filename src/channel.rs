@@ -28,6 +28,9 @@ pub const DEFAULT_MAX_KNOWN_ITEM_IDS: usize = 65_536;
 /// Default timeout waiting for the server `Welcome` handshake frame before triggering reconnect/backoff.
 pub const DEFAULT_WELCOME_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Bounded time spent attempting to flush a polite WebSocket `Close` frame during shutdown.
+const CLOSE_FRAME_TIMEOUT: Duration = Duration::from_millis(100);
+
 /// Configuration for [`ObservationalObserver`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObserverConfig {
@@ -200,21 +203,39 @@ struct SharedState {
     drained_notify: Notify,
 }
 
+struct ObserverInner {
+    shared: Arc<SharedState>,
+    shutdown_tx: watch::Sender<bool>,
+    worker_handle: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Drop for ObserverInner {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.shared.outbox.lock() {
+            state.closed = true;
+        }
+        let _ = self.shutdown_tx.send(true);
+        self.shared.wake_tx.notify_waiters();
+    }
+}
+
 /// Non-blocking Observational trajectory observer with bounded ring-buffer outbox,
 /// deterministic OS-username masking, RFC 9562 UUIDv8 deduplication, and background
 /// WebSocket reconnect/replay worker.
 #[derive(Clone)]
 pub struct ObservationalObserver {
-    shared: Arc<SharedState>,
-    shutdown_tx: watch::Sender<bool>,
+    inner: Arc<ObserverInner>,
 }
 
 impl std::fmt::Debug for ObservationalObserver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ObservationalObserver")
-            .field("ws_url", &self.shared.config.ws_url)
-            .field("max_outbox_frames", &self.shared.config.max_outbox_frames)
-            .field("metrics", &self.shared.metrics.snapshot())
+            .field("ws_url", &self.inner.shared.config.ws_url)
+            .field(
+                "max_outbox_frames",
+                &self.inner.shared.config.max_outbox_frames,
+            )
+            .field("metrics", &self.inner.shared.metrics.snapshot())
             .finish()
     }
 }
@@ -272,19 +293,23 @@ impl ObservationalObserver {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let worker_shared = Arc::clone(&shared);
-        tokio::spawn(async move {
+        let worker_handle = tokio::spawn(async move {
             run_ws_worker(worker_shared, shutdown_rx).await;
         });
 
         Self {
-            shared,
-            shutdown_tx,
+            inner: Arc::new(ObserverInner {
+                shared,
+                shutdown_tx,
+                worker_handle: tokio::sync::Mutex::new(Some(worker_handle)),
+            }),
         }
     }
 
     /// Current number of deduplicated `known_item_ids` retained in the bounded cache.
     pub fn known_item_ids_len(&self) -> usize {
-        self.shared
+        self.inner
+            .shared
             .outbox
             .lock()
             .map(|g| g.known_item_ids.len())
@@ -293,26 +318,38 @@ impl ObservationalObserver {
 
     /// Borrow the atomic [`ObserverMetrics`] counters.
     pub fn metrics(&self) -> &ObserverMetrics {
-        &self.shared.metrics
+        &self.inner.shared.metrics
     }
 
     /// Return a point-in-time [`ObserverMetricsSnapshot`].
     pub fn metrics_snapshot(&self) -> ObserverMetricsSnapshot {
-        self.shared.metrics.snapshot()
+        self.inner.shared.metrics.snapshot()
     }
 
     /// Borrow the active [`UsernameMasker`].
     pub fn masker(&self) -> &UsernameMasker {
-        &self.shared.masker
+        &self.inner.shared.masker
     }
 
     /// Current number of unacknowledged frames held in the bounded outbox.
     pub fn outbox_len(&self) -> usize {
-        self.shared
+        self.inner
+            .shared
             .outbox
             .lock()
             .map(|g| g.outbox.len())
             .unwrap_or(0)
+    }
+
+    /// Returns `true` if the background WebSocket worker task has already exited.
+    pub fn is_worker_finished(&self) -> bool {
+        match self.inner.worker_handle.try_lock() {
+            Ok(guard) => match guard.as_ref() {
+                Some(handle) => handle.is_finished(),
+                None => true,
+            },
+            Err(_) => false,
+        }
     }
 
     /// Synchronously observe a [`TrajectoryEvent`] without EVER blocking the agent loop.
@@ -321,17 +358,17 @@ impl ObservationalObserver {
     /// already known from `welcome.knownItemIds`, enforces the bounded outbox policy with
     /// explicit `dropped_overflow` loss accounting, and wakes the background WS worker.
     pub fn observe_non_blocking(&self, event: TrajectoryEvent) -> ObserveOutcome {
-        let item = ItemSpec::from_trajectory_event(&event, &self.shared.masker);
+        let item = ItemSpec::from_trajectory_event(&event, &self.inner.shared.masker);
         self.enqueue_item(item)
     }
 
     /// Enqueue a pre-normalized (and already masked) [`ItemSpec`] without blocking.
     pub fn enqueue_item(&self, item: ItemSpec) -> ObserveOutcome {
         let item_id = item.id;
-        let max_frames = self.shared.config.max_outbox_frames;
+        let max_frames = self.inner.shared.config.max_outbox_frames;
 
         let outcome = {
-            let mut state = match self.shared.outbox.lock() {
+            let mut state = match self.inner.shared.outbox.lock() {
                 Ok(guard) => guard,
                 Err(_) => return ObserveOutcome::Closed,
             };
@@ -339,32 +376,36 @@ impl ObservationalObserver {
                 return ObserveOutcome::Closed;
             }
             if state.known_item_ids.contains(&item_id) {
-                self.shared
+                self.inner
+                    .shared
                     .metrics
                     .deduped_by_welcome
                     .fetch_add(1, Ordering::Relaxed);
                 return ObserveOutcome::DedupedByWelcome { item_id };
             }
             if max_frames == 0 {
-                self.shared
+                self.inner
+                    .shared
                     .metrics
                     .dropped_overflow
                     .fetch_add(1, Ordering::Relaxed);
                 return ObserveOutcome::DroppedOverflow { item_id };
             }
             if state.outbox.len() >= max_frames {
-                match self.shared.overflow_policy {
+                match self.inner.shared.overflow_policy {
                     OverflowPolicy::DropOldest => {
                         while state.outbox.len() >= max_frames {
                             let _ = state.outbox.pop_front();
-                            self.shared
+                            self.inner
+                                .shared
                                 .metrics
                                 .dropped_overflow
                                 .fetch_add(1, Ordering::Relaxed);
                         }
                     }
                     OverflowPolicy::DropNewest => {
-                        self.shared
+                        self.inner
+                            .shared
                             .metrics
                             .dropped_overflow
                             .fetch_add(1, Ordering::Relaxed);
@@ -375,11 +416,15 @@ impl ObservationalObserver {
             let seq = state.next_seq;
             state.next_seq = state.next_seq.saturating_add(1);
             state.outbox.push_back(QueuedFrame { seq, item });
-            self.shared.metrics.enqueued.fetch_add(1, Ordering::Relaxed);
+            self.inner
+                .shared
+                .metrics
+                .enqueued
+                .fetch_add(1, Ordering::Relaxed);
             ObserveOutcome::Enqueued { seq, item_id }
         };
 
-        self.shared.wake_tx.notify_one();
+        self.inner.shared.wake_tx.notify_one();
         outcome
     }
 
@@ -388,7 +433,7 @@ impl ObservationalObserver {
     pub async fn wait_drained(&self, timeout: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            let notified = self.shared.drained_notify.notified();
+            let notified = self.inner.shared.drained_notify.notified();
             if self.outbox_len() == 0 {
                 return true;
             }
@@ -403,26 +448,45 @@ impl ObservationalObserver {
         }
     }
 
-    /// Stop accepting new frames, optionally wait up to `drain_timeout` for pending frames
-    /// to be acknowledged, and terminate the background WebSocket worker cleanly.
-    pub async fn close(&self, drain_timeout: Duration) {
-        if let Ok(mut state) = self.shared.outbox.lock() {
+    /// Synchronously stop accepting new frames and signal the background WebSocket
+    /// worker to terminate without blocking.
+    pub fn close(&self) {
+        if let Ok(mut state) = self.inner.shared.outbox.lock() {
             state.closed = true;
         }
-        if !drain_timeout.is_zero() {
-            let _ = self.wait_drained(drain_timeout).await;
-        }
-        let _ = self.shutdown_tx.send(true);
-        self.shared.wake_tx.notify_waiters();
+        let _ = self.inner.shutdown_tx.send(true);
+        self.inner.shared.wake_tx.notify_waiters();
     }
 
-    /// Immediately signal the background WebSocket worker to terminate without waiting to drain.
-    pub fn shutdown(&self) {
-        if let Ok(mut state) = self.shared.outbox.lock() {
-            state.closed = true;
+    /// Stop accepting new frames, signal the background WebSocket worker to exit,
+    /// and await its termination up to `timeout`, aborting the task if it does not
+    /// finish before the deadline.
+    pub async fn shutdown(&self, timeout: Duration) {
+        self.close();
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut guard = match self.inner.worker_handle.try_lock() {
+            Ok(g) => g,
+            Err(_) => {
+                let Ok(g) =
+                    tokio::time::timeout_at(deadline, self.inner.worker_handle.lock()).await
+                else {
+                    return;
+                };
+                g
+            }
+        };
+        if let Some(mut handle) = guard.take() {
+            if handle.is_finished() {
+                let _ = handle.await;
+            } else {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero()
+                    || tokio::time::timeout(remaining, &mut handle).await.is_err()
+                {
+                    handle.abort();
+                }
+            }
         }
-        let _ = self.shutdown_tx.send(true);
-        self.shared.wake_tx.notify_waiters();
     }
 }
 
@@ -468,13 +532,33 @@ fn current_nanos() -> u64 {
         .unwrap_or(0)
 }
 
+fn is_shutdown(shutdown_rx: &watch::Receiver<bool>) -> bool {
+    *shutdown_rx.borrow() || shutdown_rx.has_changed().is_err()
+}
+
+/// Resolves once shutdown is requested (`*shutdown_rx.borrow() == true`) OR the last
+/// `watch::Sender<bool>` is dropped (`changed().is_err()`), preventing any hot spin on
+/// an already-closed watch channel.
+async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *shutdown_rx.borrow() {
+            return;
+        }
+        let changed = shutdown_rx.changed().await;
+        if changed.is_err() || *shutdown_rx.borrow() {
+            return;
+        }
+    }
+}
+
 async fn sleep_or_shutdown(duration: Duration, shutdown_rx: &mut watch::Receiver<bool>) -> bool {
-    if *shutdown_rx.borrow() {
+    if is_shutdown(shutdown_rx) {
         return true;
     }
     tokio::select! {
-        _ = tokio::time::sleep(duration) => *shutdown_rx.borrow(),
-        changed = shutdown_rx.changed() => changed.is_err() || *shutdown_rx.borrow(),
+        biased;
+        _ = wait_for_shutdown(shutdown_rx) => true,
+        _ = tokio::time::sleep(duration) => is_shutdown(shutdown_rx),
     }
 }
 
@@ -483,7 +567,7 @@ async fn run_ws_worker(shared: Arc<SharedState>, mut shutdown_rx: watch::Receive
     let mut has_attempted_once = false;
 
     loop {
-        if *shutdown_rx.borrow() {
+        if is_shutdown(&shutdown_rx) {
             break;
         }
         if has_attempted_once {
@@ -492,8 +576,9 @@ async fn run_ws_worker(shared: Arc<SharedState>, mut shutdown_rx: watch::Receive
         has_attempted_once = true;
 
         let connect_res = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown_rx) => None,
             res = tokio_tungstenite::connect_async(&shared.config.ws_url) => Some(res),
-            _ = shutdown_rx.changed() => None,
         };
         let Some(connect_res) = connect_res else {
             break;
@@ -527,7 +612,15 @@ async fn run_ws_worker(shared: Arc<SharedState>, mut shutdown_rx: watch::Receive
             Ok(s) => s,
             Err(_) => break,
         };
-        if ws_sink.send(Message::Text(hello_text.into())).await.is_err() {
+        let hello_res = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown_rx) => {
+                let _ = tokio::time::timeout(CLOSE_FRAME_TIMEOUT, ws_sink.send(Message::Close(None))).await;
+                return;
+            }
+            res = ws_sink.send(Message::Text(hello_text.into())) => res,
+        };
+        if hello_res.is_err() {
             let delay_ms = compute_jittered_backoff_ms(
                 shared.config.initial_backoff_ms,
                 shared.config.max_backoff_ms,
@@ -547,14 +640,12 @@ async fn run_ws_worker(shared: Arc<SharedState>, mut shutdown_rx: watch::Receive
         let welcome_wait = tokio::time::timeout(shared.welcome_timeout, async {
             while !welcomed {
                 let next_msg = tokio::select! {
-                    msg = ws_rx.next() => msg,
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
-                            let _ = ws_sink.send(Message::Close(None)).await;
-                            return true;
-                        }
-                        continue;
+                    biased;
+                    _ = wait_for_shutdown(&mut shutdown_rx) => {
+                        let _ = tokio::time::timeout(CLOSE_FRAME_TIMEOUT, ws_sink.send(Message::Close(None))).await;
+                        return true;
                     }
+                    msg = ws_rx.next() => msg,
                 };
                 match next_msg {
                     Some(Ok(Message::Text(text))) => {
@@ -567,7 +658,15 @@ async fn run_ws_worker(shared: Arc<SharedState>, mut shutdown_rx: watch::Receive
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
-                        if ws_sink.send(Message::Pong(payload)).await.is_err() {
+                        let pong_res = tokio::select! {
+                            biased;
+                            _ = wait_for_shutdown(&mut shutdown_rx) => {
+                                let _ = tokio::time::timeout(CLOSE_FRAME_TIMEOUT, ws_sink.send(Message::Close(None))).await;
+                                return true;
+                            }
+                            res = ws_sink.send(Message::Pong(payload)) => res,
+                        };
+                        if pong_res.is_err() {
                             break;
                         }
                     }
@@ -583,7 +682,7 @@ async fn run_ws_worker(shared: Arc<SharedState>, mut shutdown_rx: watch::Receive
             Ok(true) => return,
             Ok(false) => {}
             Err(_) => {
-                let _ = ws_sink.send(Message::Close(None)).await;
+                let _ = tokio::time::timeout(CLOSE_FRAME_TIMEOUT, ws_sink.send(Message::Close(None))).await;
             }
         }
 
@@ -607,6 +706,11 @@ async fn run_ws_worker(shared: Arc<SharedState>, mut shutdown_rx: watch::Receive
         let mut connection_alive = true;
 
         while connection_alive {
+            if is_shutdown(&shutdown_rx) {
+                let _ = tokio::time::timeout(CLOSE_FRAME_TIMEOUT, ws_sink.send(Message::Close(None))).await;
+                return;
+            }
+
             // Register wake interest BEFORE checking the outbox so no enqueue wakeup is lost.
             let wake_fut = shared.wake_tx.notified();
             tokio::pin!(wake_fut);
@@ -633,7 +737,15 @@ async fn run_ws_worker(shared: Arc<SharedState>, mut shutdown_rx: watch::Receive
                 let Ok(json_str) = serde_json::to_string(&wire) else {
                     continue;
                 };
-                if ws_sink.send(Message::Text(json_str.into())).await.is_err() {
+                let send_res = tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(&mut shutdown_rx) => {
+                        let _ = tokio::time::timeout(CLOSE_FRAME_TIMEOUT, ws_sink.send(Message::Close(None))).await;
+                        return;
+                    }
+                    res = ws_sink.send(Message::Text(json_str.into())) => res,
+                };
+                if send_res.is_err() {
                     connection_alive = false;
                     break;
                 }
@@ -646,8 +758,10 @@ async fn run_ws_worker(shared: Arc<SharedState>, mut shutdown_rx: watch::Receive
             }
 
             tokio::select! {
-                _ = &mut wake_fut => {
-                    // Loop immediately to flush newly enqueued frames.
+                biased;
+                _ = wait_for_shutdown(&mut shutdown_rx) => {
+                    let _ = tokio::time::timeout(CLOSE_FRAME_TIMEOUT, ws_sink.send(Message::Close(None))).await;
+                    return;
                 }
                 incoming = ws_rx.next() => {
                     match incoming {
@@ -657,7 +771,15 @@ async fn run_ws_worker(shared: Arc<SharedState>, mut shutdown_rx: watch::Receive
                             }
                         }
                         Some(Ok(Message::Ping(payload))) => {
-                            if ws_sink.send(Message::Pong(payload)).await.is_err() {
+                            let pong_res = tokio::select! {
+                                biased;
+                                _ = wait_for_shutdown(&mut shutdown_rx) => {
+                                    let _ = tokio::time::timeout(CLOSE_FRAME_TIMEOUT, ws_sink.send(Message::Close(None))).await;
+                                    return;
+                                }
+                                res = ws_sink.send(Message::Pong(payload)) => res,
+                            };
+                            if pong_res.is_err() {
                                 connection_alive = false;
                             }
                         }
@@ -668,11 +790,8 @@ async fn run_ws_worker(shared: Arc<SharedState>, mut shutdown_rx: watch::Receive
                         _ => {}
                     }
                 }
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
-                        let _ = ws_sink.send(Message::Close(None)).await;
-                        return;
-                    }
+                _ = &mut wake_fut => {
+                    // Loop immediately to flush newly enqueued frames.
                 }
             }
         }
@@ -768,5 +887,152 @@ fn handle_server_frame(shared: &SharedState, frame: ServerFrame) {
             }
         }
         ServerFrame::Reject { seq: None, .. } => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    fn make_shared(ws_url: String, welcome_timeout: Duration, initial_backoff_ms: u64) -> Arc<SharedState> {
+        Arc::new(SharedState {
+            config: ObserverConfig {
+                ws_url,
+                max_outbox_frames: 16,
+                username_to_mask: "tester".to_owned(),
+                initial_backoff_ms,
+                max_backoff_ms: initial_backoff_ms.max(100),
+            },
+            overflow_policy: OverflowPolicy::DropOldest,
+            session_id: "closed-watch-unit".to_owned(),
+            welcome_timeout,
+            masker: UsernameMasker::new("tester"),
+            metrics: ObserverMetrics::default(),
+            outbox: Mutex::new(OutboxState {
+                next_seq: 1,
+                outbox: VecDeque::new(),
+                known_item_ids: BoundedKnownIds::new(DEFAULT_MAX_KNOWN_ITEM_IDS),
+                closed: false,
+            }),
+            wake_tx: Notify::new(),
+            drained_notify: Notify::new(),
+        })
+    }
+
+    /// Regression test H26: dropping `watch::Sender<bool>` WITHOUT sending `true` must immediately
+    /// terminate `run_ws_worker` in the active frame I/O loop, welcome handshake, AND backoff sleep
+    /// without spinning on `RecvError`.
+    #[tokio::test]
+    async fn h26_closed_watch_channel_without_true_exits_worker_without_spinning() {
+        // 1. Active connected frame I/O loop (post-Welcome): drop `shutdown_tx` with value still `false`.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let welcomed_notify = Arc::new(Notify::new());
+            let welcomed_srv = Arc::clone(&welcomed_notify);
+
+            let srv = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                let _ = ws.next().await; // Hello
+                let welcome = ServerFrame::Welcome {
+                    session_id: Some("io-closed-watch".to_owned()),
+                    known_item_ids: vec![],
+                };
+                ws.send(Message::Text(serde_json::to_string(&welcome).unwrap().into()))
+                    .await
+                    .unwrap();
+                welcomed_srv.notify_one();
+                // Wait for client close frame / EOF.
+                while let Some(Ok(msg)) = ws.next().await {
+                    if matches!(msg, Message::Close(_)) {
+                        break;
+                    }
+                }
+            });
+
+            let shared = make_shared(format!("ws://{addr}"), Duration::from_secs(10), 10_000);
+            let (tx, rx) = watch::channel(false);
+            let worker = tokio::spawn(run_ws_worker(shared, rx));
+
+            tokio::time::timeout(Duration::from_secs(2), welcomed_notify.notified())
+                .await
+                .expect("server sent Welcome");
+            // Yield briefly so worker enters active I/O select loop.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+
+            // Drop sender WITHOUT calling tx.send(true)!
+            drop(tx);
+
+            tokio::time::timeout(Duration::from_millis(500), worker)
+                .await
+                .expect("worker must exit immediately on closed watch channel in I/O loop")
+                .expect("worker task ok");
+            tokio::time::timeout(Duration::from_millis(500), srv)
+                .await
+                .expect("server saw close/EOF")
+                .expect("server task ok");
+        }
+
+        // 2. Pending Welcome handshake (silent server): drop `shutdown_tx` with value still `false`.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hello_seen = Arc::new(Notify::new());
+            let hello_srv = Arc::clone(&hello_seen);
+
+            let srv = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                let _ = ws.next().await; // consume Hello, never send Welcome
+                hello_srv.notify_one();
+                while let Some(Ok(msg)) = ws.next().await {
+                    if matches!(msg, Message::Close(_)) {
+                        break;
+                    }
+                }
+            });
+
+            let shared = make_shared(format!("ws://{addr}"), Duration::from_secs(30), 10_000);
+            let (tx, rx) = watch::channel(false);
+            let worker = tokio::spawn(run_ws_worker(shared, rx));
+
+            tokio::time::timeout(Duration::from_secs(2), hello_seen.notified())
+                .await
+                .expect("server read Hello");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+
+            drop(tx);
+
+            tokio::time::timeout(Duration::from_millis(500), worker)
+                .await
+                .expect("worker must exit immediately on closed watch channel during Welcome wait")
+                .expect("worker task ok");
+            tokio::time::timeout(Duration::from_millis(500), srv)
+                .await
+                .expect("server saw close/EOF")
+                .expect("server task ok");
+        }
+
+        // 3. Backoff sleep (dead port, 30s backoff): drop `shutdown_tx` with value still `false`.
+        {
+            let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let dead_addr = dead.local_addr().unwrap();
+            drop(dead);
+
+            let shared = make_shared(format!("ws://{dead_addr}"), Duration::from_secs(10), 30_000);
+            let (tx, rx) = watch::channel(false);
+            let worker = tokio::spawn(run_ws_worker(shared, rx));
+
+            // Allow first connect attempt to fail and enter 30s backoff sleep.
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            drop(tx);
+
+            tokio::time::timeout(Duration::from_millis(500), worker)
+                .await
+                .expect("worker must exit immediately on closed watch channel during backoff sleep")
+                .expect("worker task ok");
+        }
     }
 }

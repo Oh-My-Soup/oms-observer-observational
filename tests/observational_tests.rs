@@ -374,7 +374,7 @@ async fn test_3_live_ws_dedup_masking_ack_reconnect_replay_and_offline_overflow(
     let drained = observer.wait_drained(Duration::from_secs(5)).await;
     assert!(drained, "outbox must drain cleanly after reconnect replay and cumulative ack");
 
-    observer.close(Duration::from_millis(200)).await;
+    observer.shutdown(Duration::from_secs(2)).await;
     tokio::time::timeout(Duration::from_secs(5), server_handle)
         .await
         .expect("server task finished")
@@ -480,7 +480,7 @@ async fn test_3_live_ws_dedup_masking_ack_reconnect_replay_and_offline_overflow(
     assert_eq!(offline.outbox_len(), 4);
     assert_eq!(off_snap.acked, 0);
 
-    offline.shutdown();
+    offline.shutdown(Duration::from_secs(2)).await;
 }
 
 /// Regression test M12a: `known_item_ids` is strictly bounded and evicts oldest entries first.
@@ -578,7 +578,7 @@ async fn m12_bounded_known_item_ids_evicts_oldest_entries() {
         "oldest evicted item 0 must enqueue instead of being retained forever; got {outcome_old:?}"
     );
 
-    observer.shutdown();
+    observer.shutdown(Duration::from_secs(2)).await;
     let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
 }
 
@@ -669,8 +669,240 @@ async fn m12_silent_welcome_handshake_times_out_and_reconnects() {
         "server must have received 2 connections (silent #1 timed out -> healthy #2)"
     );
 
-    observer.close(Duration::from_millis(100)).await;
+    observer.shutdown(Duration::from_secs(2)).await;
     tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .expect("server exited cleanly")
+        .unwrap();
+}
+
+/// Regression test H26a: `ObservationalObserver::shutdown(timeout)` terminates connected,
+/// silent-welcome, and backoff-sleeping workers cleanly within milliseconds without spinning,
+/// and synchronous `close()` stops intake without blocking.
+#[tokio::test]
+async fn h26_bounded_shutdown_terminates_connected_and_connecting_workers_cleanly() {
+    // 1. Connected observer (post-Welcome, idle in frame I/O loop).
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let welcomed = Arc::new(tokio::sync::Notify::new());
+        let welcomed_srv = Arc::clone(&welcomed);
+        let server_closed = Arc::new(tokio::sync::Notify::new());
+        let server_closed_srv = Arc::clone(&server_closed);
+
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let _ = ws.next().await; // Hello
+            let frame = ServerFrame::Welcome {
+                session_id: Some("h26-connected".to_owned()),
+                known_item_ids: vec![],
+            };
+            ws.send(Message::Text(serde_json::to_string(&frame).unwrap().into()))
+                .await
+                .unwrap();
+            welcomed_srv.notify_one();
+            while let Some(Ok(msg)) = ws.next().await {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
+            server_closed_srv.notify_one();
+        });
+
+        let observer = ObservationalObserver::start(ObserverConfig {
+            ws_url: format!("ws://{addr}"),
+            max_outbox_frames: 16,
+            username_to_mask: "tester".to_owned(),
+            initial_backoff_ms: 5_000,
+            max_backoff_ms: 10_000,
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), welcomed.notified())
+            .await
+            .expect("connected & received Welcome");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        let t0 = Instant::now();
+        observer.shutdown(Duration::from_secs(2)).await;
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "bounded shutdown of connected observer took too long: {elapsed:?}"
+        );
+        assert!(observer.is_worker_finished());
+
+        // Subsequent observe calls must report Closed, and second shutdown must be idempotent.
+        assert_eq!(
+            observer.observe_non_blocking(make_event(901, "message", json!({"text": "after"}))),
+            ObserveOutcome::Closed
+        );
+        observer.shutdown(Duration::from_millis(50)).await;
+
+        tokio::time::timeout(Duration::from_secs(1), server_closed.notified())
+            .await
+            .expect("server observed polite close / EOF");
+        server.await.unwrap();
+    }
+
+    // 2. Connecting / silent-Welcome observer with a long 30s welcome_timeout.
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hello_seen = Arc::new(tokio::sync::Notify::new());
+        let hello_srv = Arc::clone(&hello_seen);
+
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let _ = ws.next().await; // Hello, stay silent
+            hello_srv.notify_one();
+            while let Some(Ok(msg)) = ws.next().await {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
+        });
+
+        let observer = ObservationalObserver::start_with_limits(
+            ObserverConfig {
+                ws_url: format!("ws://{addr}"),
+                max_outbox_frames: 16,
+                username_to_mask: "tester".to_owned(),
+                initial_backoff_ms: 30_000,
+                max_backoff_ms: 30_000,
+            },
+            OverflowPolicy::DropOldest,
+            "h26-silent-welcome",
+            Duration::from_secs(30),
+            DEFAULT_MAX_KNOWN_ITEM_IDS,
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), hello_seen.notified())
+            .await
+            .expect("server read Hello");
+
+        let t0 = Instant::now();
+        observer.shutdown(Duration::from_secs(2)).await;
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "shutdown during silent Welcome must not wait for 30s timeout (took {elapsed:?})"
+        );
+        assert!(observer.is_worker_finished());
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .expect("silent server saw disconnect")
+            .unwrap();
+    }
+
+    // 3. Backoff-sleeping observer (dead port, 30s backoff) + synchronous `close()`.
+    {
+        let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+
+        let observer = ObservationalObserver::start(ObserverConfig {
+            ws_url: format!("ws://{dead_addr}"),
+            max_outbox_frames: 8,
+            username_to_mask: "tester".to_owned(),
+            initial_backoff_ms: 30_000,
+            max_backoff_ms: 30_000,
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Synchronous `close()` never blocks and immediately rejects new items.
+        observer.close();
+        assert_eq!(
+            observer.observe_non_blocking(make_event(902, "message", json!({"text": "closed"}))),
+            ObserveOutcome::Closed
+        );
+
+        let t0 = Instant::now();
+        observer.shutdown(Duration::from_secs(2)).await;
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "shutdown during 30s backoff must exit within milliseconds (took {elapsed:?})"
+        );
+        assert!(observer.is_worker_finished());
+    }
+}
+
+/// Regression test H26b: Dropping one clone keeps the worker alive for remaining clones,
+/// and dropping the LAST `ObservationalObserver` handle terminates the worker cleanly within
+/// milliseconds without leaking connections or spinning.
+#[tokio::test]
+async fn h26_dropping_all_handles_terminates_worker_cleanly_without_leaking_connections() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let conn_closed = Arc::new(tokio::sync::Notify::new());
+    let conn_closed_srv = Arc::clone(&conn_closed);
+
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        let _ = ws.next().await; // Hello
+        let welcome = ServerFrame::Welcome {
+            session_id: Some("h26-drop-test".to_owned()),
+            known_item_ids: vec![],
+        };
+        ws.send(Message::Text(serde_json::to_string(&welcome).unwrap().into()))
+            .await
+            .unwrap();
+
+        while let Some(Ok(msg)) = ws.next().await {
+            match msg {
+                Message::Text(text) => {
+                    if let Ok(ClientFrame::Item { seq, .. }) = serde_json::from_str(&text) {
+                        let ack = ServerFrame::Ack { seq };
+                        ws.send(Message::Text(serde_json::to_string(&ack).unwrap().into()))
+                            .await
+                            .unwrap();
+                    }
+                }
+                Message::Close(_) => break,
+                _ => {}
+            }
+        }
+        conn_closed_srv.notify_one();
+    });
+
+    let obs_a = ObservationalObserver::start(ObserverConfig {
+        ws_url: format!("ws://{addr}"),
+        max_outbox_frames: 16,
+        username_to_mask: "tester".to_owned(),
+        initial_backoff_ms: 100,
+        max_backoff_ms: 500,
+    });
+    let obs_b = obs_a.clone();
+
+    // Dropping one clone must NOT prematurely shut down the worker while `obs_b` is alive!
+    drop(obs_a);
+    obs_b
+        .observe(make_event(910, "message", json!({"text": "clone alive"})))
+        .await
+        .unwrap();
+    assert!(
+        obs_b.wait_drained(Duration::from_secs(2)).await,
+        "remaining clone must still deliver and drain frames after sibling clone is dropped"
+    );
+    assert!(!obs_b.is_worker_finished());
+
+    // Dropping the LAST handle without calling close()/shutdown() must cleanly shut down
+    // the worker and close the WebSocket connection within milliseconds!
+    let t0 = Instant::now();
+    drop(obs_b);
+
+    tokio::time::timeout(Duration::from_millis(500), conn_closed.notified())
+        .await
+        .expect("dropping last ObservationalObserver handle must close WS connection promptly");
+    assert!(
+        t0.elapsed() < Duration::from_millis(500),
+        "drop-triggered shutdown took too long: {:?}",
+        t0.elapsed()
+    );
+    tokio::time::timeout(Duration::from_secs(1), server)
         .await
         .expect("server exited cleanly")
         .unwrap();
