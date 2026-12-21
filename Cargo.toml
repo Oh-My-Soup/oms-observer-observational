@@ -3,8 +3,9 @@ name = "oms-observer-observational"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.100.1"
-license = "MIT OR Apache-2.0"
-description = "Pure-Rust Observational trajectory observer for OMS v2 (RFC-0001 v5 §4.4 Slot 2, Phase 2)"
+license = "MIT"
+repository = "https://github.com/Oh-My-Soup/oms-observer-observational"
+description = "Observer for OMS that streams session activity to a WebSocket server"
 
 [dependencies]
 oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
