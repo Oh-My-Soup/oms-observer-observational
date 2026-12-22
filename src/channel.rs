@@ -1,7 +1,7 @@
 //! Bounded non-blocking outbox, explicit loss accounting, and resilient `tokio-tungstenite`
 //! WebSocket client with `welcome.knownItemIds` deduplication, cumulative `ack` draining,
 //! and jittered exponential backoff reconnect + unacked frame replay
-//! (parity with `/home/oms/observational/plugin/channel.ts`).
+//! (parity with `plugin/channel.ts` of the TypeScript plugin `observational`).
 
 mod connection;
 

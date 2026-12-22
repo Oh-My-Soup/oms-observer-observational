@@ -1,5 +1,5 @@
 //! RFC 9562 `UUIDv8` content-addressed `ItemSpec` normalization
-//! (parity with `/home/oms/observational/plugin/items.ts` & `protocol.ts`).
+//! (parity with `items.ts` and `protocol.ts` of the TypeScript plugin `observational`).
 
 use std::collections::BTreeMap;
 

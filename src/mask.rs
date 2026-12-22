@@ -1,4 +1,5 @@
-//! Deterministic OS-username masker (parity with `/home/oms/observational/plugin/mask.ts`).
+//! Deterministic OS-username masker (parity with `mask.ts` of the TypeScript plugin
+//! `observational`).
 //!
 //! Derives a deterministic three-word hyphenated placeholder from the SHA-256 digest of
 //! the username (or session seed) and recursively scrubs case-insensitive occurrences of
