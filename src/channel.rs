@@ -549,10 +549,11 @@ impl ObservationalObserver {
         if let Some(handle) = worker.as_mut() {
             let mut finished = false;
             if !*self.inner.shutdown_tx.borrow() {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 tokio::select! {
                     biased;
                     _ = &mut *handle => finished = true,
-                    _ = self.wait_drained(timeout) => {}
+                    _ = self.wait_drained(remaining) => {}
                 }
             }
             self.close();
