@@ -501,11 +501,11 @@ mod tests {
         })
     }
 
-    /// Regression test H26: dropping `watch::Sender<bool>` WITHOUT sending `true` must immediately
+    /// Dropping `watch::Sender<bool>` WITHOUT sending `true` must immediately
     /// terminate `run_ws_worker` in the active frame I/O loop, welcome handshake, AND backoff sleep
     /// without spinning on `RecvError`.
     #[tokio::test]
-    async fn h26_closed_watch_channel_without_true_exits_worker_without_spinning() {
+    async fn closed_watch_channel_without_true_exits_worker_without_spinning() {
         // 1. Active connected frame I/O loop (post-Welcome): drop `shutdown_tx` with value still `false`.
         {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

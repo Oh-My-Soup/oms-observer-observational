@@ -558,9 +558,9 @@ async fn test_3_live_ws_dedup_masking_ack_reconnect_replay_and_offline_overflow(
     offline.shutdown(Duration::from_secs(2)).await;
 }
 
-/// Regression test M12a: `known_item_ids` is strictly bounded and evicts oldest entries first.
+/// `known_item_ids` is strictly bounded and evicts oldest entries first.
 #[tokio::test]
-async fn m12_bounded_known_item_ids_evicts_oldest_entries() {
+async fn bounded_known_item_ids_evicts_oldest_entries() {
     assert_eq!(DEFAULT_MAX_KNOWN_ITEM_IDS, 65_536);
     assert_eq!(DEFAULT_WELCOME_TIMEOUT, Duration::from_secs(15));
 
@@ -659,10 +659,10 @@ async fn m12_bounded_known_item_ids_evicts_oldest_entries() {
     let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
 }
 
-/// Regression test M12b: A silent server that never sends `Welcome` triggers `welcome_timeout`
+/// A silent server that never sends `Welcome` triggers `welcome_timeout`
 /// and reconnects with backoff instead of stalling indefinitely.
 #[tokio::test]
-async fn m12_silent_welcome_handshake_times_out_and_reconnects() {
+async fn silent_welcome_handshake_times_out_and_reconnects() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
@@ -753,11 +753,11 @@ async fn m12_silent_welcome_handshake_times_out_and_reconnects() {
         .unwrap();
 }
 
-/// Regression test H26a: `ObservationalObserver::shutdown(timeout)` terminates connected,
+/// `ObservationalObserver::shutdown(timeout)` terminates connected,
 /// silent-welcome, and backoff-sleeping workers cleanly within milliseconds without spinning,
 /// and synchronous `close()` stops intake without blocking.
 #[tokio::test]
-async fn h26_bounded_shutdown_terminates_connected_and_connecting_workers_cleanly() {
+async fn bounded_shutdown_terminates_connected_and_connecting_workers_cleanly() {
     // 1. Connected observer (post-Welcome, idle in frame I/O loop).
     {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -772,7 +772,7 @@ async fn h26_bounded_shutdown_terminates_connected_and_connecting_workers_cleanl
             let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
             let _ = ws.next().await; // Hello
             let frame = ServerFrame::Welcome {
-                session_id: Some("h26-connected".to_owned()),
+                session_id: Some("connected".to_owned()),
                 known_item_ids: vec![],
             };
             ws.send(Message::Text(serde_json::to_string(&frame).unwrap().into()))
@@ -850,7 +850,7 @@ async fn h26_bounded_shutdown_terminates_connected_and_connecting_workers_cleanl
                 max_backoff_ms: 30_000,
             },
             OverflowPolicy::DropOldest,
-            "h26-silent-welcome",
+            "silent-welcome",
             Duration::from_secs(30),
             DEFAULT_MAX_KNOWN_ITEM_IDS,
         );
@@ -906,11 +906,11 @@ async fn h26_bounded_shutdown_terminates_connected_and_connecting_workers_cleanl
     }
 }
 
-/// Regression test H26b: Dropping one clone keeps the worker alive for remaining clones,
+/// Dropping one clone keeps the worker alive for remaining clones,
 /// and dropping the LAST `ObservationalObserver` handle terminates the worker cleanly within
 /// milliseconds without leaking connections or spinning.
 #[tokio::test]
-async fn h26_dropping_all_handles_terminates_worker_cleanly_without_leaking_connections() {
+async fn dropping_all_handles_terminates_worker_cleanly_without_leaking_connections() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let conn_closed = Arc::new(tokio::sync::Notify::new());
@@ -921,7 +921,7 @@ async fn h26_dropping_all_handles_terminates_worker_cleanly_without_leaking_conn
         let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
         let _ = ws.next().await; // Hello
         let welcome = ServerFrame::Welcome {
-            session_id: Some("h26-drop-test".to_owned()),
+            session_id: Some("drop-test".to_owned()),
             known_item_ids: vec![],
         };
         ws.send(Message::Text(
