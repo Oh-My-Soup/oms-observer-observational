@@ -31,7 +31,8 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// Default maximum number of `known_item_ids` retained in memory before evicting oldest entries.
 pub const DEFAULT_MAX_KNOWN_ITEM_IDS: usize = 65_536;
 
-/// Default timeout waiting for the server `Welcome` handshake frame before triggering reconnect/backoff.
+/// Default time for the server to accept the connection, and then to send its `Welcome` frame,
+/// before the worker backs off and reconnects.
 pub const DEFAULT_WELCOME_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Configuration for [`ObservationalObserver`].
@@ -308,6 +309,8 @@ impl ObservationalObserver {
     }
 
     /// Start an [`ObservationalObserver`] with explicit `welcome_timeout` and `max_known_item_ids` bounds.
+    ///
+    /// `welcome_timeout` limits both the connection attempt and the wait for `Welcome`.
     pub fn start_with_limits(
         config: ObserverConfig,
         overflow_policy: OverflowPolicy,

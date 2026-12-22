@@ -1125,3 +1125,58 @@ async fn rejected_and_late_events_are_counted_by_cause() {
     assert_eq!(counts.dropped_closed, 1, "{counts:?}");
     assert_eq!(counts.dropped_total(), 2, "{counts:?}");
 }
+
+/// The first connection is accepted, but the server never answers the WebSocket handshake on it.
+#[tokio::test]
+async fn a_server_that_never_answers_the_handshake_does_not_block_the_next_attempt() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_url = format!("ws://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (_unanswered, _) = listener.accept().await.unwrap();
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        let _ = ws.next().await; // Hello
+        let welcome = ServerFrame::Welcome {
+            session_id: None,
+            known_item_ids: vec![],
+        };
+        ws.send(Message::Text(
+            serde_json::to_string(&welcome).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+        while let Some(Ok(message)) = ws.next().await {
+            let Message::Text(text) = message else {
+                continue;
+            };
+            if let Ok(ClientFrame::Item { seq, .. }) = serde_json::from_str(&text) {
+                let ack = serde_json::to_string(&ServerFrame::Ack { seq }).unwrap();
+                ws.send(Message::Text(ack.into())).await.unwrap();
+            }
+        }
+    });
+
+    let observer = ObservationalObserver::start_with_limits(
+        ObserverConfig {
+            ws_url,
+            max_outbox_frames: 16,
+            username_to_mask: "tester".to_owned(),
+            initial_backoff_ms: 1,
+            max_backoff_ms: 1,
+        },
+        OverflowPolicy::DropOldest,
+        "unanswered-handshake",
+        Duration::from_millis(500),
+        DEFAULT_MAX_KNOWN_ITEM_IDS,
+    );
+    observe_messages(&observer, 1);
+
+    assert!(
+        observer.wait_drained(Duration::from_secs(20)).await,
+        "{:?}",
+        observer.metrics_snapshot()
+    );
+    assert_eq!(observer.metrics_snapshot().acked, 1);
+    observer.shutdown(Duration::from_secs(2)).await;
+    server.abort();
+}

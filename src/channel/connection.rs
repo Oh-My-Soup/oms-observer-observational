@@ -139,13 +139,17 @@ pub(super) async fn run_ws_worker(
         let connect_res = tokio::select! {
             biased;
             () = wait_for_shutdown(&mut shutdown_rx) => None,
-            res = tokio_tungstenite::connect_async(&shared.config.ws_url) => Some(res),
+            res = tokio::time::timeout(
+                shared.welcome_timeout,
+                tokio_tungstenite::connect_async(&shared.config.ws_url),
+            ) => Some(res),
         };
         let Some(connect_res) = connect_res else {
             break;
         };
 
-        let Ok((ws_stream, _response)) = connect_res else {
+        // A server that accepts the connection but never answers it counts as unreachable.
+        let Ok(Ok((ws_stream, _response))) = connect_res else {
             let delay_ms = compute_jittered_backoff_ms(
                 shared.config.initial_backoff_ms,
                 shared.config.max_backoff_ms,
