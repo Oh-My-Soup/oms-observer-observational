@@ -61,13 +61,25 @@ pub enum OverflowPolicy {
 }
 
 /// Explicit atomic loss-accounting and throughput metrics per RFC-0001 §4.4 Slot 2.
+///
+/// Every frame that is lost adds one to exactly one of the `dropped_*` counters.
 #[derive(Debug, Default)]
 pub struct ObserverMetrics {
     pub enqueued: AtomicU64,
     pub sent: AtomicU64,
     pub acked: AtomicU64,
     pub deduped_by_welcome: AtomicU64,
+    /// Dropped because the bounded outbox was full.
     pub dropped_overflow: AtomicU64,
+    /// Refused by the server.
+    pub dropped_rejected: AtomicU64,
+    /// Observed after the observer was closed.
+    pub dropped_closed: AtomicU64,
+    /// Still waiting for an acknowledgement when the observer closed. The server may have
+    /// received some of them.
+    pub dropped_shutdown: AtomicU64,
+    /// Could not be encoded as JSON.
+    pub dropped_unencodable: AtomicU64,
     pub reconnects: AtomicU64,
 }
 
@@ -79,7 +91,26 @@ pub struct ObserverMetricsSnapshot {
     pub acked: u64,
     pub deduped_by_welcome: u64,
     pub dropped_overflow: u64,
+    pub dropped_rejected: u64,
+    pub dropped_closed: u64,
+    pub dropped_shutdown: u64,
+    pub dropped_unencodable: u64,
     pub reconnects: u64,
+}
+
+impl ObserverMetricsSnapshot {
+    /// Number of lost frames of all causes.
+    pub fn dropped_total(&self) -> u64 {
+        [
+            self.dropped_overflow,
+            self.dropped_rejected,
+            self.dropped_closed,
+            self.dropped_shutdown,
+            self.dropped_unencodable,
+        ]
+        .into_iter()
+        .fold(0, u64::saturating_add)
+    }
 }
 
 impl ObserverMetrics {
@@ -91,6 +122,10 @@ impl ObserverMetrics {
             acked: self.acked.load(Ordering::Relaxed),
             deduped_by_welcome: self.deduped_by_welcome.load(Ordering::Relaxed),
             dropped_overflow: self.dropped_overflow.load(Ordering::Relaxed),
+            dropped_rejected: self.dropped_rejected.load(Ordering::Relaxed),
+            dropped_closed: self.dropped_closed.load(Ordering::Relaxed),
+            dropped_shutdown: self.dropped_shutdown.load(Ordering::Relaxed),
+            dropped_unencodable: self.dropped_unencodable.load(Ordering::Relaxed),
             reconnects: self.reconnects.load(Ordering::Relaxed),
         }
     }
@@ -105,7 +140,7 @@ pub enum ObserveOutcome {
     DedupedByWelcome { item_id: Uuid },
     /// Dropped immediately due to bounded outbox overflow (`DropNewest` or `max_outbox_frames == 0`).
     DroppedOverflow { item_id: Uuid },
-    /// Observer was already shut down; frame ignored.
+    /// Observer was already shut down; frame dropped and counted in `dropped_closed`.
     Closed,
 }
 
@@ -382,12 +417,21 @@ impl ObservationalObserver {
         let max_frames = self.inner.shared.config.max_outbox_frames;
 
         let outcome = {
-            let Ok(mut state) = self.inner.shared.outbox.lock() else {
+            let Some(mut state) = self
+                .inner
+                .shared
+                .outbox
+                .lock()
+                .ok()
+                .filter(|state| !state.closed)
+            else {
+                self.inner
+                    .shared
+                    .metrics
+                    .dropped_closed
+                    .fetch_add(1, Ordering::Relaxed);
                 return ObserveOutcome::Closed;
             };
-            if state.closed {
-                return ObserveOutcome::Closed;
-            }
             if state.known_item_ids.contains(&item_id) {
                 self.inner
                     .shared
@@ -463,9 +507,19 @@ impl ObservationalObserver {
 
     /// Synchronously stop accepting new frames and signal the background WebSocket
     /// worker to terminate without blocking.
+    ///
+    /// Frames that are not acknowledged yet are dropped and counted in `dropped_shutdown`. Use
+    /// [`Self::shutdown`] to give them time.
     pub fn close(&self) {
         if let Ok(mut state) = self.inner.shared.outbox.lock() {
             state.closed = true;
+            let undelivered = u64::try_from(state.outbox.len()).unwrap_or(u64::MAX);
+            state.outbox.clear();
+            self.inner
+                .shared
+                .metrics
+                .dropped_shutdown
+                .fetch_add(undelivered, Ordering::Relaxed);
         }
         #[expect(
             clippy::let_underscore_must_use,
@@ -475,38 +529,45 @@ impl ObservationalObserver {
         self.inner.shared.wake_tx.notify_waiters();
     }
 
-    /// Stop accepting new frames, signal the background WebSocket worker to exit,
-    /// and await its termination up to `timeout`, aborting the task if it does not
-    /// finish before the deadline.
-    pub async fn shutdown(&self, timeout: Duration) {
-        self.close();
+    /// Stop accepting new frames, wait for the queued ones to be acknowledged, and end the
+    /// background WebSocket worker. All of this takes at most `timeout`.
+    ///
+    /// The wait ends early if the server cannot be reached or the connection breaks. Frames that
+    /// are not acknowledged by then are counted in `dropped_shutdown`. Returns the final counts.
+    pub async fn shutdown(&self, timeout: Duration) -> ObserverMetricsSnapshot {
         let deadline = tokio::time::Instant::now() + timeout;
-        let mut guard = if let Ok(guard) = self.inner.worker_handle.try_lock() {
-            guard
-        } else {
-            let Ok(guard) =
-                tokio::time::timeout_at(deadline, self.inner.worker_handle.lock()).await
-            else {
-                return;
-            };
-            guard
+        if let Ok(mut state) = self.inner.shared.outbox.lock() {
+            state.closed = true;
+        }
+        // A worker that waits to reconnect tries once more right away.
+        self.inner.shared.wake_tx.notify_one();
+
+        let Ok(mut worker) =
+            tokio::time::timeout_at(deadline, self.inner.worker_handle.lock()).await
+        else {
+            // Another call is still shutting down. It counts the frames that are left.
+            return self.metrics_snapshot();
         };
-        if let Some(mut handle) = guard.take() {
-            if handle.is_finished() {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "shutdown only waits for the finished worker to be reaped"
-                )]
-                let _ = handle.await;
-            } else {
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if remaining.is_zero()
-                    || tokio::time::timeout(remaining, &mut handle).await.is_err()
-                {
-                    handle.abort();
+        if let Some(handle) = worker.as_mut() {
+            let mut finished = false;
+            if !*self.inner.shutdown_tx.borrow() {
+                tokio::select! {
+                    biased;
+                    _ = &mut *handle => finished = true,
+                    _ = self.wait_drained(timeout) => {}
                 }
             }
+            self.close();
+            if !finished
+                && tokio::time::timeout_at(deadline, &mut *handle)
+                    .await
+                    .is_err()
+            {
+                handle.abort();
+            }
         }
+        *worker = None;
+        self.metrics_snapshot()
     }
 }
 
@@ -579,14 +640,36 @@ async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
     }
 }
 
-async fn sleep_or_shutdown(duration: Duration, shutdown_rx: &mut watch::Receiver<bool>) -> bool {
-    if is_shutdown(shutdown_rx) {
+/// Whether no new frames are accepted, so the worker only has to deliver the queued ones.
+fn is_draining(shared: &SharedState) -> bool {
+    shared.outbox.lock().map_or(true, |state| state.closed)
+}
+
+/// Wait before the next connection attempt. Returns `true` if there must not be one.
+///
+/// A failed attempt while draining is the last one. A drain that starts during the wait ends it,
+/// so the queued frames get one more attempt.
+async fn wait_to_reconnect(
+    shared: &SharedState,
+    duration: Duration,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    if is_shutdown(shutdown_rx) || is_draining(shared) {
         return true;
     }
-    tokio::select! {
-        biased;
-        () = wait_for_shutdown(shutdown_rx) => true,
-        () = tokio::time::sleep(duration) => is_shutdown(shutdown_rx),
+    let sleep = tokio::time::sleep(duration);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            biased;
+            () = wait_for_shutdown(shutdown_rx) => return true,
+            () = &mut sleep => return is_shutdown(shutdown_rx),
+            () = shared.wake_tx.notified() => {
+                if is_draining(shared) {
+                    return false;
+                }
+            }
+        }
     }
 }
 
@@ -630,7 +713,7 @@ async fn run_ws_worker(shared: Arc<SharedState>, mut shutdown_rx: watch::Receive
                 current_nanos(),
             );
             backoff_attempt = backoff_attempt.saturating_add(1);
-            if sleep_or_shutdown(Duration::from_millis(delay_ms), &mut shutdown_rx).await {
+            if wait_to_reconnect(&shared, Duration::from_millis(delay_ms), &mut shutdown_rx).await {
                 break;
             }
             continue;
@@ -662,7 +745,7 @@ async fn run_ws_worker(shared: Arc<SharedState>, mut shutdown_rx: watch::Receive
                 current_nanos(),
             );
             backoff_attempt = backoff_attempt.saturating_add(1);
-            if sleep_or_shutdown(Duration::from_millis(delay_ms), &mut shutdown_rx).await {
+            if wait_to_reconnect(&shared, Duration::from_millis(delay_ms), &mut shutdown_rx).await {
                 break;
             }
             continue;
@@ -728,7 +811,7 @@ async fn run_ws_worker(shared: Arc<SharedState>, mut shutdown_rx: watch::Receive
                 current_nanos(),
             );
             backoff_attempt = backoff_attempt.saturating_add(1);
-            if sleep_or_shutdown(Duration::from_millis(delay_ms), &mut shutdown_rx).await {
+            if wait_to_reconnect(&shared, Duration::from_millis(delay_ms), &mut shutdown_rx).await {
                 break;
             }
             continue;
@@ -769,6 +852,7 @@ async fn run_ws_worker(shared: Arc<SharedState>, mut shutdown_rx: watch::Receive
                     item: frame.item,
                 };
                 let Ok(json_str) = serde_json::to_string(&wire) else {
+                    drop_frame(&shared, frame.seq, &shared.metrics.dropped_unencodable);
                     continue;
                 };
                 let send_res = tokio::select! {
@@ -837,9 +921,25 @@ async fn run_ws_worker(shared: Arc<SharedState>, mut shutdown_rx: watch::Receive
             current_nanos(),
         );
         backoff_attempt = backoff_attempt.saturating_add(1);
-        if sleep_or_shutdown(Duration::from_millis(delay_ms), &mut shutdown_rx).await {
+        if wait_to_reconnect(&shared, Duration::from_millis(delay_ms), &mut shutdown_rx).await {
             break;
         }
+    }
+}
+
+/// Remove a frame that will never be delivered from the outbox, and count it in `counter`.
+fn drop_frame(shared: &SharedState, seq: u64, counter: &AtomicU64) {
+    let mut became_empty = false;
+    if let Ok(mut state) = shared.outbox.lock() {
+        let before = state.outbox.len();
+        state.outbox.retain(|frame| frame.seq != seq);
+        if state.outbox.len() < before {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+        became_empty = state.outbox.is_empty();
+    }
+    if became_empty {
+        shared.drained_notify.notify_waiters();
     }
 }
 
@@ -907,14 +1007,7 @@ fn handle_server_frame(shared: &SharedState, frame: ServerFrame) {
             }
         }
         ServerFrame::Reject { seq: Some(seq), .. } => {
-            let mut became_empty = false;
-            if let Ok(mut state) = shared.outbox.lock() {
-                state.outbox.retain(|frame| frame.seq != seq);
-                became_empty = state.outbox.is_empty();
-            }
-            if became_empty {
-                shared.drained_notify.notify_waiters();
-            }
+            drop_frame(shared, seq, &shared.metrics.dropped_rejected);
         }
         ServerFrame::Reject { seq: None, .. } => {}
     }

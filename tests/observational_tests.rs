@@ -986,3 +986,142 @@ async fn h26_dropping_all_handles_terminates_worker_cleanly_without_leaking_conn
         .expect("server exited cleanly")
         .unwrap();
 }
+
+/// What the test server does with the items it receives.
+#[derive(Debug, Clone, Copy)]
+enum ItemReply {
+    /// Acknowledge each item after a short delay.
+    AckLate,
+    /// Refuse the first item and acknowledge the others.
+    RejectFirst,
+    /// Read the items, but never answer.
+    Silent,
+}
+
+/// An observer and a server for its one connection.
+async fn observer_with_server(reply: ItemReply) -> ObservationalObserver {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_url = format!("ws://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        let _ = ws.next().await; // Hello
+        let welcome = ServerFrame::Welcome {
+            session_id: None,
+            known_item_ids: vec![],
+        };
+        let _ = ws
+            .send(Message::Text(
+                serde_json::to_string(&welcome).unwrap().into(),
+            ))
+            .await;
+        while let Some(Ok(message)) = ws.next().await {
+            let Message::Text(text) = message else {
+                continue;
+            };
+            let Ok(ClientFrame::Item { seq, .. }) = serde_json::from_str(&text) else {
+                continue;
+            };
+            let answer = match reply {
+                ItemReply::Silent => continue,
+                ItemReply::RejectFirst if seq == 1 => ServerFrame::Reject {
+                    seq: Some(seq),
+                    error: "refused".to_owned(),
+                },
+                ItemReply::RejectFirst => ServerFrame::Ack { seq },
+                ItemReply::AckLate => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    ServerFrame::Ack { seq }
+                }
+            };
+            let _ = ws
+                .send(Message::Text(
+                    serde_json::to_string(&answer).unwrap().into(),
+                ))
+                .await;
+        }
+    });
+    ObservationalObserver::start(ObserverConfig {
+        ws_url,
+        max_outbox_frames: 16,
+        username_to_mask: "tester".to_owned(),
+        initial_backoff_ms: 30_000,
+        max_backoff_ms: 30_000,
+    })
+}
+
+fn observe_messages(observer: &ObservationalObserver, count: u64) {
+    for number in 0..count {
+        let outcome = observer.observe_non_blocking(make_event(
+            1_000 + number,
+            "message",
+            json!({ "text": format!("event {number}") }),
+        ));
+        assert!(matches!(outcome, ObserveOutcome::Enqueued { .. }));
+    }
+}
+
+#[tokio::test]
+async fn shutdown_delivers_the_events_that_are_still_queued() {
+    let observer = observer_with_server(ItemReply::AckLate).await;
+    observe_messages(&observer, 3);
+
+    let counts = observer.shutdown(Duration::from_secs(10)).await;
+    assert_eq!(counts.acked, 3, "{counts:?}");
+    assert_eq!(counts.dropped_total(), 0, "{counts:?}");
+    assert!(observer.is_worker_finished());
+}
+
+#[tokio::test]
+async fn shutdown_ends_at_its_limit_and_counts_what_was_not_acknowledged() {
+    let observer = observer_with_server(ItemReply::Silent).await;
+    observe_messages(&observer, 3);
+
+    let started = Instant::now();
+    let counts = observer.shutdown(Duration::from_millis(100)).await;
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(counts.dropped_shutdown, 3, "{counts:?}");
+    assert_eq!(counts.dropped_total(), 3, "{counts:?}");
+
+    // A second shutdown must not count them again.
+    let again = observer.shutdown(Duration::from_millis(100)).await;
+    assert_eq!(again, counts);
+}
+
+#[tokio::test]
+async fn shutdown_does_not_wait_for_a_server_that_cannot_be_reached() {
+    let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead.local_addr().unwrap();
+    drop(dead);
+    let observer = ObservationalObserver::start(ObserverConfig {
+        ws_url: format!("ws://{dead_addr}"),
+        max_outbox_frames: 16,
+        username_to_mask: "tester".to_owned(),
+        initial_backoff_ms: 30_000,
+        max_backoff_ms: 30_000,
+    });
+    observe_messages(&observer, 2);
+
+    let started = Instant::now();
+    let counts = observer.shutdown(Duration::from_secs(20)).await;
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(counts.dropped_shutdown, 2, "{counts:?}");
+}
+
+#[tokio::test]
+async fn rejected_and_late_events_are_counted_by_cause() {
+    let observer = observer_with_server(ItemReply::RejectFirst).await;
+    observe_messages(&observer, 2);
+    assert!(observer.wait_drained(Duration::from_secs(10)).await);
+
+    observer.close();
+    assert_eq!(
+        observer.observe_non_blocking(make_event(2_000, "message", json!({ "text": "late" }))),
+        ObserveOutcome::Closed
+    );
+    let counts = observer.metrics_snapshot();
+    assert_eq!(counts.acked, 1, "{counts:?}");
+    assert_eq!(counts.dropped_rejected, 1, "{counts:?}");
+    assert_eq!(counts.dropped_closed, 1, "{counts:?}");
+    assert_eq!(counts.dropped_total(), 2, "{counts:?}");
+}
