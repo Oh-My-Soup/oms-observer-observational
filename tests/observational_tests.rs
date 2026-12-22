@@ -1088,6 +1088,26 @@ async fn shutdown_ends_at_its_limit_and_counts_what_was_not_acknowledged() {
     assert_eq!(again, counts);
 }
 
+/// The first call holds the worker for most of the time that the second one has, and is cancelled.
+#[tokio::test]
+async fn a_shutdown_that_waited_for_a_cancelled_one_still_ends_at_its_limit() {
+    let observer = observer_with_server(ItemReply::Silent).await;
+    observe_messages(&observer, 1);
+
+    let started = Instant::now();
+    let (cancelled, counts) = tokio::join!(
+        tokio::time::timeout(
+            Duration::from_millis(1_500),
+            observer.shutdown(Duration::from_mins(1)),
+        ),
+        observer.shutdown(Duration::from_secs(2)),
+    );
+    let elapsed = started.elapsed();
+    assert!(cancelled.is_err(), "the first call must not end by itself");
+    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+    assert_eq!(counts.dropped_shutdown, 1, "{counts:?}");
+}
+
 #[tokio::test]
 async fn shutdown_does_not_wait_for_a_server_that_cannot_be_reached() {
     let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
