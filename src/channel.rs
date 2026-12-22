@@ -3,21 +3,26 @@
 //! and jittered exponential backoff reconnect + unacked frame replay
 //! (parity with `/home/oms/observational/plugin/channel.ts`).
 
-use crate::items::ItemSpec;
-use crate::mask::UsernameMasker;
+use std::{
+    collections::{HashSet, VecDeque},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
 use oms_contracts::TrajectoryEvent;
 use oms_sdk::{SdkError, TrajectoryObserver};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::{watch, Notify};
+use tokio::sync::{Notify, watch};
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
+
+use crate::{items::ItemSpec, mask::UsernameMasker};
 
 /// Wire protocol version matching `observational/src/shared/protocol.ts`.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -682,7 +687,9 @@ async fn run_ws_worker(shared: Arc<SharedState>, mut shutdown_rx: watch::Receive
             Ok(true) => return,
             Ok(false) => {}
             Err(_) => {
-                let _ = tokio::time::timeout(CLOSE_FRAME_TIMEOUT, ws_sink.send(Message::Close(None))).await;
+                let _ =
+                    tokio::time::timeout(CLOSE_FRAME_TIMEOUT, ws_sink.send(Message::Close(None)))
+                        .await;
             }
         }
 
@@ -707,7 +714,9 @@ async fn run_ws_worker(shared: Arc<SharedState>, mut shutdown_rx: watch::Receive
 
         while connection_alive {
             if is_shutdown(&shutdown_rx) {
-                let _ = tokio::time::timeout(CLOSE_FRAME_TIMEOUT, ws_sink.send(Message::Close(None))).await;
+                let _ =
+                    tokio::time::timeout(CLOSE_FRAME_TIMEOUT, ws_sink.send(Message::Close(None)))
+                        .await;
                 return;
             }
 
@@ -867,10 +876,7 @@ fn handle_server_frame(shared: &SharedState, frame: ServerFrame) {
                 became_empty = state.outbox.is_empty();
             }
             if acked_now > 0 {
-                shared
-                    .metrics
-                    .acked
-                    .fetch_add(acked_now, Ordering::Relaxed);
+                shared.metrics.acked.fetch_add(acked_now, Ordering::Relaxed);
             }
             if became_empty {
                 shared.drained_notify.notify_waiters();
@@ -892,10 +898,15 @@ fn handle_server_frame(shared: &SharedState, frame: ServerFrame) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use tokio::net::TcpListener;
 
-    fn make_shared(ws_url: String, welcome_timeout: Duration, initial_backoff_ms: u64) -> Arc<SharedState> {
+    use super::*;
+
+    fn make_shared(
+        ws_url: String,
+        welcome_timeout: Duration,
+        initial_backoff_ms: u64,
+    ) -> Arc<SharedState> {
         Arc::new(SharedState {
             config: ObserverConfig {
                 ws_url,
@@ -940,9 +951,11 @@ mod tests {
                     session_id: Some("io-closed-watch".to_owned()),
                     known_item_ids: vec![],
                 };
-                ws.send(Message::Text(serde_json::to_string(&welcome).unwrap().into()))
-                    .await
-                    .unwrap();
+                ws.send(Message::Text(
+                    serde_json::to_string(&welcome).unwrap().into(),
+                ))
+                .await
+                .unwrap();
                 welcomed_srv.notify_one();
                 // Wait for client close frame / EOF.
                 while let Some(Ok(msg)) = ws.next().await {

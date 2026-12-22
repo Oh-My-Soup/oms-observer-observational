@@ -4,9 +4,10 @@
 //! the username (or session seed) and recursively scrubs case-insensitive occurrences of
 //! the username across all JSON string values AND object keys without corrupting JSON structure.
 
+use std::collections::HashSet;
+
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
 use thiserror::Error;
 
 /// Exact 108-word dictionary from `observational/plugin/mask.ts`.
@@ -88,12 +89,10 @@ impl UsernameMasker {
     }
 
     /// Construct a masker with an explicit placeholder (e.g. from `derive_placeholder_with_seed`).
-    pub fn with_placeholder(
-        username: impl Into<String>,
-        placeholder: impl Into<String>,
-    ) -> Self {
+    pub fn with_placeholder(username: impl Into<String>, placeholder: impl Into<String>) -> Self {
         let username = username.into();
-        let username_lower_chars: Vec<char> = username.chars().flat_map(char::to_lowercase).collect();
+        let username_lower_chars: Vec<char> =
+            username.chars().flat_map(char::to_lowercase).collect();
         Self {
             username,
             username_lower_chars,

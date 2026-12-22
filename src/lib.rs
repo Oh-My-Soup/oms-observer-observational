@@ -17,14 +17,14 @@ pub mod items;
 pub mod mask;
 
 pub use channel::{
-    compute_jittered_backoff_ms, ClientFrame, ObservationalObserver, ObserveOutcome,
-    ObserverConfig, ObserverMetrics, ObserverMetricsSnapshot, OverflowPolicy, ServerFrame,
-    DEFAULT_MAX_KNOWN_ITEM_IDS, DEFAULT_WELCOME_TIMEOUT, PROTOCOL_VERSION,
+    ClientFrame, DEFAULT_MAX_KNOWN_ITEM_IDS, DEFAULT_WELCOME_TIMEOUT, ObservationalObserver,
+    ObserveOutcome, ObserverConfig, ObserverMetrics, ObserverMetricsSnapshot, OverflowPolicy,
+    PROTOCOL_VERSION, ServerFrame, compute_jittered_backoff_ms,
 };
 pub use items::{
-    canonical_json, content_addressed_item_id, format_unix_ms_iso8601, uuidv8_from_sha256,
-    ItemKind, ItemRole, ItemSpec,
+    ItemKind, ItemRole, ItemSpec, canonical_json, content_addressed_item_id,
+    format_unix_ms_iso8601, uuidv8_from_sha256,
 };
 pub use mask::{
-    derive_placeholder, derive_placeholder_with_seed, MaskError, UsernameMasker, PLACEHOLDER_WORDS,
+    MaskError, PLACEHOLDER_WORDS, UsernameMasker, derive_placeholder, derive_placeholder_with_seed,
 };

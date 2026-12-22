@@ -1,23 +1,25 @@
 //! Comprehensive verification suite for `oms-observer-observational`
 //! (RFC-0001 v5 §4.4 Slot 2, §7 Phase 2).
 
+use std::{
+    collections::HashSet,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
 use futures_util::{SinkExt, StreamExt};
 use oms_contracts::{
     CapabilitySpec, ModuleManifest, NetworkProtocol, SessionId, TrajectoryEvent, TurnId,
 };
 use oms_observer_observational::{
-    canonical_json, content_addressed_item_id, derive_placeholder, uuidv8_from_sha256,
-    ClientFrame, ItemKind, ItemSpec, ObservationalObserver, ObserveOutcome, ObserverConfig,
-    OverflowPolicy, ServerFrame, UsernameMasker, DEFAULT_MAX_KNOWN_ITEM_IDS,
-    DEFAULT_WELCOME_TIMEOUT,
+    ClientFrame, DEFAULT_MAX_KNOWN_ITEM_IDS, DEFAULT_WELCOME_TIMEOUT, ItemKind, ItemSpec,
+    ObservationalObserver, ObserveOutcome, ObserverConfig, OverflowPolicy, ServerFrame,
+    UsernameMasker, canonical_json, content_addressed_item_id, derive_placeholder,
+    uuidv8_from_sha256,
 };
 use oms_sdk::TrajectoryObserver;
-use serde_json::{json, Value};
-use std::collections::HashSet;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::net::TcpListener;
-use tokio::sync::Mutex;
+use serde_json::{Value, json};
+use tokio::{net::TcpListener, sync::Mutex};
 use tokio_tungstenite::tungstenite::Message;
 use uuid::{Uuid, Variant};
 
@@ -40,7 +42,11 @@ fn test_1_deterministic_username_masking_nested_json_and_keys() {
     let p2 = derive_placeholder("alice");
     assert_eq!(p1, p2, "placeholder derivation must be deterministic");
     let parts: Vec<&str> = p1.split('-').collect();
-    assert_eq!(parts.len(), 3, "placeholder must be 3 hyphenated words: {p1}");
+    assert_eq!(
+        parts.len(),
+        3,
+        "placeholder must be 3 hyphenated words: {p1}"
+    );
     assert_eq!(
         parts.iter().collect::<HashSet<_>>().len(),
         3,
@@ -101,7 +107,9 @@ fn test_1_deterministic_username_masking_nested_json_and_keys() {
 
     // Serialized JSON masking helper also preserves valid JSON even with tricky usernames.
     let raw_str = serde_json::to_string(&input).unwrap();
-    let masked_str = masker.mask_json_str(&raw_str).expect("valid masked JSON string");
+    let masked_str = masker
+        .mask_json_str(&raw_str)
+        .expect("valid masked JSON string");
     let reparsed: Value = serde_json::from_str(&masked_str).expect("must remain valid JSON");
     assert_eq!(reparsed, masked);
 }
@@ -137,7 +145,10 @@ fn test_2_rfc9562_uuidv8_compliance_and_content_addressing() {
 
     let id_a = content_addressed_item_id(ItemKind::Message, &obj_a);
     let id_b = content_addressed_item_id(ItemKind::Message, &obj_b);
-    assert_eq!(id_a, id_b, "identical (kind, content) must produce identical UUIDv8");
+    assert_eq!(
+        id_a, id_b,
+        "identical (kind, content) must produce identical UUIDv8"
+    );
     assert_eq!(id_a.get_version_num(), 8);
     assert_eq!(id_a.get_variant(), Variant::RFC4122);
 
@@ -151,8 +162,16 @@ fn test_2_rfc9562_uuidv8_compliance_and_content_addressing() {
 
     // ItemSpec::from_trajectory_event scrubs username before deriving UUIDv8 & is deterministic.
     let masker = UsernameMasker::new("alice");
-    let ev1 = make_event(1, "message", json!({"role": "user", "content": "check /home/alice/app"}));
-    let ev2 = make_event(99, "message", json!({"role": "user", "content": "check /home/alice/app"}));
+    let ev1 = make_event(
+        1,
+        "message",
+        json!({"role": "user", "content": "check /home/alice/app"}),
+    );
+    let ev2 = make_event(
+        99,
+        "message",
+        json!({"role": "user", "content": "check /home/alice/app"}),
+    );
     let spec1 = ItemSpec::from_trajectory_event(&ev1, &masker);
     let spec2 = ItemSpec::from_trajectory_event(&ev2, &masker);
     assert_eq!(
@@ -161,7 +180,12 @@ fn test_2_rfc9562_uuidv8_compliance_and_content_addressing() {
     );
     assert_eq!(spec1.id.get_version_num(), 8);
     assert_eq!(spec1.id.get_variant(), Variant::RFC4122);
-    assert!(!serde_json::to_string(&spec1).unwrap().to_lowercase().contains("alice"));
+    assert!(
+        !serde_json::to_string(&spec1)
+            .unwrap()
+            .to_lowercase()
+            .contains("alice")
+    );
 }
 
 /// Test 3: Live `tokio-tungstenite` loopback WebSocket server proving:
@@ -224,7 +248,9 @@ async fn test_3_live_ws_dedup_masking_ack_reconnect_replay_and_offline_overflow(
     let ev_3_id = ItemSpec::from_trajectory_event(&ev_3, &masker).id;
 
     // Bind ephemeral loopback WS server.
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
     let addr = listener.local_addr().unwrap();
     let ws_url = format!("ws://{addr}");
 
@@ -260,18 +286,28 @@ async fn test_3_live_ws_dedup_masking_ack_reconnect_replay_and_offline_overflow(
                 session_id: Some("server-sess-1".to_owned()),
                 known_item_ids: vec![known_item_id],
             };
-            ws.send(Message::Text(serde_json::to_string(&welcome).unwrap().into()))
-                .await
-                .expect("send welcome #1");
+            ws.send(Message::Text(
+                serde_json::to_string(&welcome).unwrap().into(),
+            ))
+            .await
+            .expect("send welcome #1");
 
             // Receive ev_1 and ACK it, then receive ev_2 and DROP connection WITHOUT acking ev_2!
             let mut received_on_1 = 0_usize;
             while let Some(Ok(msg)) = ws.next().await {
                 if let Message::Text(text) = msg {
                     let raw = text.to_string();
-                    server_log_task.lock().await.raw_wire_messages.push(raw.clone());
+                    server_log_task
+                        .lock()
+                        .await
+                        .raw_wire_messages
+                        .push(raw.clone());
                     if let Ok(ClientFrame::Item { seq, item }) = serde_json::from_str(&raw) {
-                        server_log_task.lock().await.conn1_items.push((seq, item.id));
+                        server_log_task
+                            .lock()
+                            .await
+                            .conn1_items
+                            .push((seq, item.id));
                         received_on_1 += 1;
                         if received_on_1 == 1 {
                             // Ack ONLY the first frame!
@@ -307,18 +343,28 @@ async fn test_3_live_ws_dedup_masking_ack_reconnect_replay_and_offline_overflow(
                 session_id: Some("server-sess-1".to_owned()),
                 known_item_ids: vec![known_item_id],
             };
-            ws.send(Message::Text(serde_json::to_string(&welcome).unwrap().into()))
-                .await
-                .expect("send welcome #2");
+            ws.send(Message::Text(
+                serde_json::to_string(&welcome).unwrap().into(),
+            ))
+            .await
+            .expect("send welcome #2");
 
             let mut received_on_2 = 0_usize;
             let mut max_seq = 0_u64;
             while let Some(Ok(msg)) = ws.next().await {
                 if let Message::Text(text) = msg {
                     let raw = text.to_string();
-                    server_log_task.lock().await.raw_wire_messages.push(raw.clone());
+                    server_log_task
+                        .lock()
+                        .await
+                        .raw_wire_messages
+                        .push(raw.clone());
                     if let Ok(ClientFrame::Item { seq, item }) = serde_json::from_str(&raw) {
-                        server_log_task.lock().await.conn2_items.push((seq, item.id));
+                        server_log_task
+                            .lock()
+                            .await
+                            .conn2_items
+                            .push((seq, item.id));
                         received_on_2 += 1;
                         max_seq = max_seq.max(seq);
                         if received_on_2 >= 2 {
@@ -348,7 +394,10 @@ async fn test_3_live_ws_dedup_masking_ack_reconnect_replay_and_offline_overflow(
     assert_eq!(observer.observer_id(), "oms/observer-observational");
 
     // Enqueue ev_known (pruned/deduped by welcome) and ev_1 (acked on conn #1).
-    observer.observe(ev_known.clone()).await.expect("observe known");
+    observer
+        .observe(ev_known.clone())
+        .await
+        .expect("observe known");
     observer.observe(ev_1).await.expect("observe ev_1");
 
     // Wait for conn #1 to deliver welcome + ack ev_1 cleanly so ack(1) is deterministically
@@ -367,12 +416,18 @@ async fn test_3_live_ws_dedup_masking_ack_reconnect_replay_and_offline_overflow(
         .expect("conn #1 must drop after receiving ev_2");
 
     // Observe ev_known AGAIN (must be deduped immediately by knownItemIds) and ev_3 during reconnect!
-    observer.observe(ev_known).await.expect("observe known again");
+    observer
+        .observe(ev_known)
+        .await
+        .expect("observe known again");
     observer.observe(ev_3).await.expect("observe ev_3");
 
     // Wait for outbox to drain completely after reconnect + replay + cumulative ack!
     let drained = observer.wait_drained(Duration::from_secs(5)).await;
-    assert!(drained, "outbox must drain cleanly after reconnect replay and cumulative ack");
+    assert!(
+        drained,
+        "outbox must drain cleanly after reconnect replay and cumulative ack"
+    );
 
     observer.shutdown(Duration::from_secs(2)).await;
     tokio::time::timeout(Duration::from_secs(5), server_handle)
@@ -382,7 +437,10 @@ async fn test_3_live_ws_dedup_masking_ack_reconnect_replay_and_offline_overflow(
 
     // Verify all wire & metrics assertions!
     let log = server_log.lock().await;
-    assert_eq!(log.conn_count, 2, "client must have connected twice (initial + reconnect)");
+    assert_eq!(
+        log.conn_count, 2,
+        "client must have connected twice (initial + reconnect)"
+    );
 
     // 1. `welcome.knownItemIds` deduplication: `known_item_id` MUST NEVER appear on wire!
     let all_ids_on_wire: Vec<Uuid> = log
@@ -435,7 +493,10 @@ async fn test_3_live_ws_dedup_masking_ack_reconnect_replay_and_offline_overflow(
         snap.reconnects >= 1,
         "expected reconnects >= 1 after disconnect, got {snap:?}"
     );
-    assert_eq!(snap.acked, 3, "all 3 non-known items must be acked: {snap:?}");
+    assert_eq!(
+        snap.acked, 3,
+        "all 3 non-known items must be acked: {snap:?}"
+    );
     assert!(
         snap.sent >= 4,
         "ev_1 + ev_2 (conn1) + replayed ev_2 + ev_3 (conn2) >= 4 sends; got {snap:?}"
@@ -463,7 +524,10 @@ async fn test_3_live_ws_dedup_masking_ack_reconnect_replay_and_offline_overflow(
             "message",
             json!({"role": "user", "content": format!("offline message #{i} for /home/{username}")}),
         );
-        offline.observe(ev).await.expect("observe must never fail or block");
+        offline
+            .observe(ev)
+            .await
+            .expect("observe must never fail or block");
     }
     let elapsed = start.elapsed();
     assert!(
@@ -518,9 +582,11 @@ async fn m12_bounded_known_item_ids_evicts_oldest_entries() {
             session_id: Some("cap-test".to_owned()),
             known_item_ids: welcome_ids,
         };
-        ws.send(Message::Text(serde_json::to_string(&welcome).unwrap().into()))
-            .await
-            .unwrap();
+        ws.send(Message::Text(
+            serde_json::to_string(&welcome).unwrap().into(),
+        ))
+        .await
+        .unwrap();
         welcome_sent_task.notify_one();
         // Keep socket alive until client closes.
         while let Some(Ok(msg)) = ws.next().await {
@@ -600,9 +666,7 @@ async fn m12_silent_welcome_handshake_times_out_and_reconnects() {
         let _ = ws1.next().await; // consume Hello, send nothing!
 
         // Keep ws1 open in background so the ONLY way client reconnects is via `welcome_timeout`!
-        let hold_ws1 = tokio::spawn(async move {
-            while let Some(Ok(_)) = ws1.next().await {}
-        });
+        let hold_ws1 = tokio::spawn(async move { while let Some(Ok(_)) = ws1.next().await {} });
 
         // Connection #2: arrives AFTER client's welcome_timeout expires and reconnects!
         let (tcp2, _) = listener.accept().await.unwrap();
@@ -613,9 +677,11 @@ async fn m12_silent_welcome_handshake_times_out_and_reconnects() {
             session_id: Some("recovered-sess".to_owned()),
             known_item_ids: vec![],
         };
-        ws2.send(Message::Text(serde_json::to_string(&welcome).unwrap().into()))
-            .await
-            .unwrap();
+        ws2.send(Message::Text(
+            serde_json::to_string(&welcome).unwrap().into(),
+        ))
+        .await
+        .unwrap();
 
         if let Some(Ok(Message::Text(text))) = ws2.next().await {
             if let Ok(ClientFrame::Item { seq, .. }) = serde_json::from_str(&text) {
@@ -847,9 +913,11 @@ async fn h26_dropping_all_handles_terminates_worker_cleanly_without_leaking_conn
             session_id: Some("h26-drop-test".to_owned()),
             known_item_ids: vec![],
         };
-        ws.send(Message::Text(serde_json::to_string(&welcome).unwrap().into()))
-            .await
-            .unwrap();
+        ws.send(Message::Text(
+            serde_json::to_string(&welcome).unwrap().into(),
+        ))
+        .await
+        .unwrap();
 
         while let Some(Ok(msg)) = ws.next().await {
             match msg {

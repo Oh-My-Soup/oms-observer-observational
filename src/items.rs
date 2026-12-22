@@ -1,13 +1,15 @@
 //! RFC 9562 UUIDv8 content-addressed `ItemSpec` normalization
 //! (parity with `/home/oms/observational/plugin/items.ts` & `protocol.ts`).
 
-use crate::mask::UsernameMasker;
+use std::collections::BTreeMap;
+
 use oms_contracts::TrajectoryEvent;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
 use uuid::Uuid;
+
+use crate::mask::UsernameMasker;
 
 /// Observational ingest item kind (matches `protocol.ts` `ItemKind`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -216,10 +218,9 @@ fn classify_category(category: &str, payload: &Value) -> (ItemKind, Option<ItemR
             ItemKind::ToolCall,
             inferred_role.or(Some(ItemRole::Assistant)),
         ),
-        "tool_result" | "toolresult" => (
-            ItemKind::ToolResult,
-            inferred_role.or(Some(ItemRole::Tool)),
-        ),
+        "tool_result" | "toolresult" => {
+            (ItemKind::ToolResult, inferred_role.or(Some(ItemRole::Tool)))
+        }
         "compaction" | "compaction_summary" => {
             (ItemKind::Compaction, inferred_role.or(Some(ItemRole::User)))
         }
