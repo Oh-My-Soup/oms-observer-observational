@@ -46,7 +46,7 @@ pub fn derive_placeholder_with_seed(seed: &str, username: &str) -> String {
     let mut digest = Sha256::digest(format!("username-redirect:{seed}").as_bytes());
     let mut offset: usize = 0;
     let mut chosen: Vec<&'static str> = Vec::with_capacity(3);
-    let mut seen: HashSet<&'static str> = HashSet::with_capacity(3);
+    let mut used_words: HashSet<&'static str> = HashSet::with_capacity(3);
     let mut guard: usize = 0;
 
     while chosen.len() < 3 && guard < 10_000 {
@@ -55,17 +55,25 @@ pub fn derive_placeholder_with_seed(seed: &str, username: &str) -> String {
             digest = Sha256::digest(digest);
             offset = 0;
         }
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "the digest is rehashed above unless `offset + 2 <= digest.len()`"
+        )]
         let idx = u16::from_be_bytes([digest[offset], digest[offset + 1]]) as usize
             % PLACEHOLDER_WORDS.len();
         offset += 2;
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "`idx` is reduced modulo `PLACEHOLDER_WORDS.len()`"
+        )]
         let word = PLACEHOLDER_WORDS[idx];
-        if seen.contains(word) {
+        if used_words.contains(word) {
             continue;
         }
         if !username_lower.is_empty() && word.contains(&username_lower) {
             continue;
         }
-        seen.insert(word);
+        used_words.insert(word);
         chosen.push(word);
     }
 
@@ -120,12 +128,12 @@ impl UsernameMasker {
         let mut out = String::with_capacity(input.len());
         let mut i = 0;
 
-        while i < chars.len() {
-            if let Some(advance) = match_case_insensitive_prefix(&chars[i..], needle) {
+        while let Some(rest @ &[first, ..]) = chars.get(i..) {
+            if let Some(advance) = match_case_insensitive_prefix(rest, needle) {
                 out.push_str(&self.placeholder);
                 i += advance;
             } else {
-                out.push(chars[i]);
+                out.push(first);
                 i += 1;
             }
         }
@@ -139,12 +147,14 @@ impl UsernameMasker {
             return value.clone();
         }
         match value {
-            Value::String(s) => Value::String(self.mask_text(s)),
-            Value::Array(items) => Value::Array(items.iter().map(|v| self.mask_json(v)).collect()),
+            Value::String(text) => Value::String(self.mask_text(text)),
+            Value::Array(items) => {
+                Value::Array(items.iter().map(|item| self.mask_json(item)).collect())
+            }
             Value::Object(map) => {
                 let mut out = Map::with_capacity(map.len());
-                for (k, v) in map {
-                    out.insert(self.mask_text(k), self.mask_json(v));
+                for (key, child) in map {
+                    out.insert(self.mask_text(key), self.mask_json(child));
                 }
                 Value::Object(out)
             }

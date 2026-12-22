@@ -4,7 +4,7 @@
 //! # Key Guarantees
 //! - `#![forbid(unsafe_code)]`
 //! - Deterministic 3-word OS-username masking over all JSON values and object keys (`mask`)
-//! - RFC 9562 UUIDv8 content-addressed `ItemSpec` normalization (`items`)
+//! - RFC 9562 `UUIDv8` content-addressed `ItemSpec` normalization (`items`)
 //! - Bounded non-blocking outbox with explicit atomic loss accounting (`ObserverMetrics`)
 //!   and resilient `tokio-tungstenite` WebSocket transport with `welcome.knownItemIds`
 //!   deduplication, cumulative `ack` draining, and jittered exponential backoff replay (`channel`)

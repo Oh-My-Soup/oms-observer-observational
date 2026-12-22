@@ -1,6 +1,8 @@
 //! Comprehensive verification suite for `oms-observer-observational`
 //! (RFC-0001 v5 §4.4 Slot 2, §7 Phase 2).
 
+#![allow(clippy::let_underscore_must_use, reason = "test code")]
+
 use std::{
     collections::HashSet,
     sync::Arc,
@@ -75,8 +77,8 @@ fn test_1_deterministic_username_masking_nested_json_and_keys() {
         }
     });
 
-    let masked = masker.mask_json(&input);
-    let wire_json = serde_json::to_string(&masked).expect("valid JSON serialization");
+    let scrubbed = masker.mask_json(&input);
+    let wire_json = serde_json::to_string(&scrubbed).expect("valid JSON serialization");
 
     // Raw username must not appear anywhere (any casing) in serialized JSON!
     assert!(
@@ -90,18 +92,21 @@ fn test_1_deterministic_username_masking_nested_json_and_keys() {
     let expected_ws_key = format!("{p1}_workspace");
     let expected_inner_key = format!("{p1}_key");
 
-    assert_eq!(masked["cwd"], Value::String(expected_cwd));
-    assert_eq!(masked["mac_path"], Value::String(expected_mac));
-    assert_eq!(masked[&expected_ws_key]["owner"], Value::String(p1.clone()));
-    assert_eq!(masked[&expected_ws_key]["count"], json!(7));
-    assert_eq!(masked[&expected_ws_key]["ok"], json!(true));
-    assert_eq!(masked[&expected_ws_key]["empty"], Value::Null);
+    assert_eq!(scrubbed["cwd"], Value::String(expected_cwd));
+    assert_eq!(scrubbed["mac_path"], Value::String(expected_mac));
     assert_eq!(
-        masked[&expected_ws_key]["files"][0],
+        scrubbed[&expected_ws_key]["owner"],
+        Value::String(p1.clone())
+    );
+    assert_eq!(scrubbed[&expected_ws_key]["count"], json!(7));
+    assert_eq!(scrubbed[&expected_ws_key]["ok"], json!(true));
+    assert_eq!(scrubbed[&expected_ws_key]["empty"], Value::Null);
+    assert_eq!(
+        scrubbed[&expected_ws_key]["files"][0],
         Value::String(format!("/home/{p1}/.config/oms/settings.toml"))
     );
     assert_eq!(
-        masked[&expected_ws_key]["files"][1][&expected_inner_key],
+        scrubbed[&expected_ws_key]["files"][1][&expected_inner_key],
         Value::String(format!("authored by {p1} in /home/{p1}/repo"))
     );
 
@@ -111,10 +116,10 @@ fn test_1_deterministic_username_masking_nested_json_and_keys() {
         .mask_json_str(&raw_str)
         .expect("valid masked JSON string");
     let reparsed: Value = serde_json::from_str(&masked_str).expect("must remain valid JSON");
-    assert_eq!(reparsed, masked);
+    assert_eq!(reparsed, scrubbed);
 }
 
-/// Test 2: RFC 9562 UUIDv8 bit-level version (`8`) & variant (`0b10` / RFC 4122) compliance
+/// Test 2: RFC 9562 `UUIDv8` bit-level version (`8`) & variant (`0b10` / RFC 4122) compliance
 /// + content-addressed determinism independent of JSON key order.
 #[test]
 fn test_2_rfc9562_uuidv8_compliance_and_content_addressing() {
@@ -188,6 +193,14 @@ fn test_2_rfc9562_uuidv8_compliance_and_content_addressing() {
     );
 }
 
+#[derive(Default)]
+struct ServerLog {
+    conn_count: usize,
+    raw_wire_messages: Vec<String>,
+    conn1_items: Vec<(u64, Uuid)>,
+    conn2_items: Vec<(u64, Uuid)>,
+}
+
 /// Test 3: Live `tokio-tungstenite` loopback WebSocket server proving:
 /// - `oms-module.toml` manifest validity with `NetworkConnect` capability
 /// - `welcome.knownItemIds` deduplication
@@ -202,13 +215,18 @@ async fn test_3_live_ws_dedup_masking_ack_reconnect_replay_and_offline_overflow(
     let manifest =
         ModuleManifest::from_toml_str(include_str!("../oms-module.toml")).expect("valid manifest");
     assert_eq!(manifest.module_id.as_str(), "oms/observer-observational");
-    assert!(manifest.interfaces[0].capabilities.iter().any(|c| matches!(
-        c,
-        CapabilitySpec::NetworkConnect {
-            protocol: NetworkProtocol::Wss,
-            ..
-        }
-    )));
+    assert!(
+        manifest.interfaces[0]
+            .capabilities
+            .iter()
+            .any(|capability| matches!(
+                capability,
+                CapabilitySpec::NetworkConnect {
+                    protocol: NetworkProtocol::Wss,
+                    ..
+                }
+            ))
+    );
 
     let username = "secretuser";
     let masker = UsernameMasker::new(username);
@@ -254,13 +272,6 @@ async fn test_3_live_ws_dedup_masking_ack_reconnect_replay_and_offline_overflow(
     let addr = listener.local_addr().unwrap();
     let ws_url = format!("ws://{addr}");
 
-    #[derive(Default)]
-    struct ServerLog {
-        conn_count: usize,
-        raw_wire_messages: Vec<String>,
-        conn1_items: Vec<(u64, Uuid)>,
-        conn2_items: Vec<(u64, Uuid)>,
-    }
     let server_log = Arc::new(Mutex::new(ServerLog::default()));
     let server_log_task = Arc::clone(&server_log);
     let conn1_dropped = Arc::new(tokio::sync::Notify::new());
@@ -455,7 +466,7 @@ async fn test_3_live_ws_dedup_masking_ack_reconnect_replay_and_offline_overflow(
     );
 
     // 2. Wire masking: raw username MUST NEVER appear in any raw WebSocket text frame!
-    assert!(!log.raw_wire_messages.is_empty());
+    assert_ne!(log.raw_wire_messages, [] as [String; 0]);
     for raw in &log.raw_wire_messages {
         assert!(
             !raw.to_lowercase().contains(username),
@@ -565,7 +576,7 @@ async fn m12_bounded_known_item_ids_evicts_oldest_entries() {
         .collect();
     let item_ids: Vec<Uuid> = events
         .iter()
-        .map(|e| ItemSpec::from_trajectory_event(e, &masker).id)
+        .map(|event| ItemSpec::from_trajectory_event(event, &masker).id)
         .collect();
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

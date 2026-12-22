@@ -13,13 +13,16 @@ use std::{
 };
 
 use async_trait::async_trait;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt, stream::SplitSink};
 use oms_contracts::TrajectoryEvent;
 use oms_sdk::{SdkError, TrajectoryObserver};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::{Notify, watch};
-use tokio_tungstenite::tungstenite::Message;
+use tokio::{
+    net::TcpStream,
+    sync::{Notify, watch},
+};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 use uuid::Uuid;
 
 use crate::{items::ItemSpec, mask::UsernameMasker};
@@ -98,7 +101,7 @@ impl ObserverMetrics {
 pub enum ObserveOutcome {
     /// Enqueued into bounded outbox with the assigned monotonic sequence number.
     Enqueued { seq: u64, item_id: Uuid },
-    /// Skipped because the server already reported this UUIDv8 in `welcome.knownItemIds`.
+    /// Skipped because the server already reported this `UUIDv8` in `welcome.knownItemIds`.
     DedupedByWelcome { item_id: Uuid },
     /// Dropped immediately due to bounded outbox overflow (`DropNewest` or `max_outbox_frames == 0`).
     DroppedOverflow { item_id: Uuid },
@@ -219,13 +222,17 @@ impl Drop for ObserverInner {
         if let Ok(mut state) = self.shared.outbox.lock() {
             state.closed = true;
         }
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "send only fails when the worker has already exited and dropped its receiver"
+        )]
         let _ = self.shutdown_tx.send(true);
         self.shared.wake_tx.notify_waiters();
     }
 }
 
 /// Non-blocking Observational trajectory observer with bounded ring-buffer outbox,
-/// deterministic OS-username masking, RFC 9562 UUIDv8 deduplication, and background
+/// deterministic OS-username masking, RFC 9562 `UUIDv8` deduplication, and background
 /// WebSocket reconnect/replay worker.
 #[derive(Clone)]
 pub struct ObservationalObserver {
@@ -317,8 +324,7 @@ impl ObservationalObserver {
             .shared
             .outbox
             .lock()
-            .map(|g| g.known_item_ids.len())
-            .unwrap_or(0)
+            .map_or(0, |state| state.known_item_ids.len())
     }
 
     /// Borrow the atomic [`ObserverMetrics`] counters.
@@ -342,8 +348,7 @@ impl ObservationalObserver {
             .shared
             .outbox
             .lock()
-            .map(|g| g.outbox.len())
-            .unwrap_or(0)
+            .map_or(0, |state| state.outbox.len())
     }
 
     /// Returns `true` if the background WebSocket worker task has already exited.
@@ -359,9 +364,13 @@ impl ObservationalObserver {
 
     /// Synchronously observe a [`TrajectoryEvent`] without EVER blocking the agent loop.
     ///
-    /// Masks the event, computes its deterministic RFC 9562 UUIDv8 [`ItemSpec`], skips it if
+    /// Masks the event, computes its deterministic RFC 9562 `UUIDv8` [`ItemSpec`], skips it if
     /// already known from `welcome.knownItemIds`, enforces the bounded outbox policy with
     /// explicit `dropped_overflow` loss accounting, and wakes the background WS worker.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "public signature that takes ownership of the event"
+    )]
     pub fn observe_non_blocking(&self, event: TrajectoryEvent) -> ObserveOutcome {
         let item = ItemSpec::from_trajectory_event(&event, &self.inner.shared.masker);
         self.enqueue_item(item)
@@ -373,9 +382,8 @@ impl ObservationalObserver {
         let max_frames = self.inner.shared.config.max_outbox_frames;
 
         let outcome = {
-            let mut state = match self.inner.shared.outbox.lock() {
-                Ok(guard) => guard,
-                Err(_) => return ObserveOutcome::Closed,
+            let Ok(mut state) = self.inner.shared.outbox.lock() else {
+                return ObserveOutcome::Closed;
             };
             if state.closed {
                 return ObserveOutcome::Closed;
@@ -459,6 +467,10 @@ impl ObservationalObserver {
         if let Ok(mut state) = self.inner.shared.outbox.lock() {
             state.closed = true;
         }
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "send only fails when the worker has already exited and dropped its receiver"
+        )]
         let _ = self.inner.shutdown_tx.send(true);
         self.inner.shared.wake_tx.notify_waiters();
     }
@@ -469,19 +481,22 @@ impl ObservationalObserver {
     pub async fn shutdown(&self, timeout: Duration) {
         self.close();
         let deadline = tokio::time::Instant::now() + timeout;
-        let mut guard = match self.inner.worker_handle.try_lock() {
-            Ok(g) => g,
-            Err(_) => {
-                let Ok(g) =
-                    tokio::time::timeout_at(deadline, self.inner.worker_handle.lock()).await
-                else {
-                    return;
-                };
-                g
-            }
+        let mut guard = if let Ok(guard) = self.inner.worker_handle.try_lock() {
+            guard
+        } else {
+            let Ok(guard) =
+                tokio::time::timeout_at(deadline, self.inner.worker_handle.lock()).await
+            else {
+                return;
+            };
+            guard
         };
         if let Some(mut handle) = guard.take() {
             if handle.is_finished() {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "shutdown only waits for the finished worker to be reaped"
+                )]
                 let _ = handle.await;
             } else {
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -497,7 +512,7 @@ impl ObservationalObserver {
 
 #[async_trait]
 impl TrajectoryObserver for ObservationalObserver {
-    fn observer_id(&self) -> &str {
+    fn observer_id(&self) -> &'static str {
         "oms/observer-observational"
     }
 
@@ -522,10 +537,17 @@ pub fn compute_jittered_backoff_ms(
     let mut hasher = Sha256::new();
     hasher.update(attempt.to_le_bytes());
     hasher.update(entropy_seed.to_le_bytes());
-    let digest = hasher.finalize();
-    let sample = u16::from_le_bytes([digest[0], digest[1]]) as f64 / f64::from(u16::MAX);
+    let digest: [u8; 32] = hasher.finalize().into();
+    let [low, high, ..] = digest;
+    let sample = f64::from(u16::from_le_bytes([low, high])) / f64::from(u16::MAX);
     // Jitter factor in [0.75, 1.25]
     let factor = 0.75 + 0.5 * sample;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
+        reason = "deliberate float jitter of a non-negative value, clamped to `cap` below"
+    )]
     let jittered = ((exp as f64) * factor).round() as u64;
     jittered.clamp(1, cap)
 }
@@ -533,8 +555,9 @@ pub fn compute_jittered_backoff_ms(
 fn current_nanos() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() as u64 ^ d.as_secs())
-        .unwrap_or(0)
+        .map_or(0, |elapsed| {
+            u64::from(elapsed.subsec_nanos()) ^ elapsed.as_secs()
+        })
 }
 
 fn is_shutdown(shutdown_rx: &watch::Receiver<bool>) -> bool {
@@ -562,9 +585,19 @@ async fn sleep_or_shutdown(duration: Duration, shutdown_rx: &mut watch::Receiver
     }
     tokio::select! {
         biased;
-        _ = wait_for_shutdown(shutdown_rx) => true,
-        _ = tokio::time::sleep(duration) => is_shutdown(shutdown_rx),
+        () = wait_for_shutdown(shutdown_rx) => true,
+        () = tokio::time::sleep(duration) => is_shutdown(shutdown_rx),
     }
+}
+
+type WsSink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
+
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "the close frame is best effort on a connection that is being abandoned"
+)]
+async fn send_close_frame(ws_sink: &mut WsSink) {
+    let _ = tokio::time::timeout(CLOSE_FRAME_TIMEOUT, ws_sink.send(Message::Close(None))).await;
 }
 
 async fn run_ws_worker(shared: Arc<SharedState>, mut shutdown_rx: watch::Receiver<bool>) {
@@ -582,28 +615,25 @@ async fn run_ws_worker(shared: Arc<SharedState>, mut shutdown_rx: watch::Receive
 
         let connect_res = tokio::select! {
             biased;
-            _ = wait_for_shutdown(&mut shutdown_rx) => None,
+            () = wait_for_shutdown(&mut shutdown_rx) => None,
             res = tokio_tungstenite::connect_async(&shared.config.ws_url) => Some(res),
         };
         let Some(connect_res) = connect_res else {
             break;
         };
 
-        let (ws_stream, _response) = match connect_res {
-            Ok(pair) => pair,
-            Err(_) => {
-                let delay_ms = compute_jittered_backoff_ms(
-                    shared.config.initial_backoff_ms,
-                    shared.config.max_backoff_ms,
-                    backoff_attempt,
-                    current_nanos(),
-                );
-                backoff_attempt = backoff_attempt.saturating_add(1);
-                if sleep_or_shutdown(Duration::from_millis(delay_ms), &mut shutdown_rx).await {
-                    break;
-                }
-                continue;
+        let Ok((ws_stream, _response)) = connect_res else {
+            let delay_ms = compute_jittered_backoff_ms(
+                shared.config.initial_backoff_ms,
+                shared.config.max_backoff_ms,
+                backoff_attempt,
+                current_nanos(),
+            );
+            backoff_attempt = backoff_attempt.saturating_add(1);
+            if sleep_or_shutdown(Duration::from_millis(delay_ms), &mut shutdown_rx).await {
+                break;
             }
+            continue;
         };
 
         let (mut ws_sink, mut ws_rx) = ws_stream.split();
@@ -613,14 +643,13 @@ async fn run_ws_worker(shared: Arc<SharedState>, mut shutdown_rx: watch::Receive
             protocol: PROTOCOL_VERSION,
             session_id: shared.session_id.clone(),
         };
-        let hello_text = match serde_json::to_string(&hello) {
-            Ok(s) => s,
-            Err(_) => break,
+        let Ok(hello_text) = serde_json::to_string(&hello) else {
+            break;
         };
         let hello_res = tokio::select! {
             biased;
-            _ = wait_for_shutdown(&mut shutdown_rx) => {
-                let _ = tokio::time::timeout(CLOSE_FRAME_TIMEOUT, ws_sink.send(Message::Close(None))).await;
+            () = wait_for_shutdown(&mut shutdown_rx) => {
+                send_close_frame(&mut ws_sink).await;
                 return;
             }
             res = ws_sink.send(Message::Text(hello_text.into())) => res,
@@ -646,8 +675,8 @@ async fn run_ws_worker(shared: Arc<SharedState>, mut shutdown_rx: watch::Receive
             while !welcomed {
                 let next_msg = tokio::select! {
                     biased;
-                    _ = wait_for_shutdown(&mut shutdown_rx) => {
-                        let _ = tokio::time::timeout(CLOSE_FRAME_TIMEOUT, ws_sink.send(Message::Close(None))).await;
+                    () = wait_for_shutdown(&mut shutdown_rx) => {
+                        send_close_frame(&mut ws_sink).await;
                         return true;
                     }
                     msg = ws_rx.next() => msg,
@@ -665,8 +694,8 @@ async fn run_ws_worker(shared: Arc<SharedState>, mut shutdown_rx: watch::Receive
                     Some(Ok(Message::Ping(payload))) => {
                         let pong_res = tokio::select! {
                             biased;
-                            _ = wait_for_shutdown(&mut shutdown_rx) => {
-                                let _ = tokio::time::timeout(CLOSE_FRAME_TIMEOUT, ws_sink.send(Message::Close(None))).await;
+                            () = wait_for_shutdown(&mut shutdown_rx) => {
+                                send_close_frame(&mut ws_sink).await;
                                 return true;
                             }
                             res = ws_sink.send(Message::Pong(payload)) => res,
@@ -687,9 +716,7 @@ async fn run_ws_worker(shared: Arc<SharedState>, mut shutdown_rx: watch::Receive
             Ok(true) => return,
             Ok(false) => {}
             Err(_) => {
-                let _ =
-                    tokio::time::timeout(CLOSE_FRAME_TIMEOUT, ws_sink.send(Message::Close(None)))
-                        .await;
+                send_close_frame(&mut ws_sink).await;
             }
         }
 
@@ -714,9 +741,7 @@ async fn run_ws_worker(shared: Arc<SharedState>, mut shutdown_rx: watch::Receive
 
         while connection_alive {
             if is_shutdown(&shutdown_rx) {
-                let _ =
-                    tokio::time::timeout(CLOSE_FRAME_TIMEOUT, ws_sink.send(Message::Close(None)))
-                        .await;
+                send_close_frame(&mut ws_sink).await;
                 return;
             }
 
@@ -731,7 +756,7 @@ async fn run_ws_worker(shared: Arc<SharedState>, mut shutdown_rx: watch::Receive
                     Ok(state) => state
                         .outbox
                         .iter()
-                        .filter(|f| f.seq > last_sent_seq)
+                        .filter(|frame| frame.seq > last_sent_seq)
                         .cloned()
                         .collect(),
                     Err(_) => break,
@@ -748,8 +773,8 @@ async fn run_ws_worker(shared: Arc<SharedState>, mut shutdown_rx: watch::Receive
                 };
                 let send_res = tokio::select! {
                     biased;
-                    _ = wait_for_shutdown(&mut shutdown_rx) => {
-                        let _ = tokio::time::timeout(CLOSE_FRAME_TIMEOUT, ws_sink.send(Message::Close(None))).await;
+                    () = wait_for_shutdown(&mut shutdown_rx) => {
+                        send_close_frame(&mut ws_sink).await;
                         return;
                     }
                     res = ws_sink.send(Message::Text(json_str.into())) => res,
@@ -768,8 +793,8 @@ async fn run_ws_worker(shared: Arc<SharedState>, mut shutdown_rx: watch::Receive
 
             tokio::select! {
                 biased;
-                _ = wait_for_shutdown(&mut shutdown_rx) => {
-                    let _ = tokio::time::timeout(CLOSE_FRAME_TIMEOUT, ws_sink.send(Message::Close(None))).await;
+                () = wait_for_shutdown(&mut shutdown_rx) => {
+                    send_close_frame(&mut ws_sink).await;
                     return;
                 }
                 incoming = ws_rx.next() => {
@@ -782,8 +807,8 @@ async fn run_ws_worker(shared: Arc<SharedState>, mut shutdown_rx: watch::Receive
                         Some(Ok(Message::Ping(payload))) => {
                             let pong_res = tokio::select! {
                                 biased;
-                                _ = wait_for_shutdown(&mut shutdown_rx) => {
-                                    let _ = tokio::time::timeout(CLOSE_FRAME_TIMEOUT, ws_sink.send(Message::Close(None))).await;
+                                () = wait_for_shutdown(&mut shutdown_rx) => {
+                                    send_close_frame(&mut ws_sink).await;
                                     return;
                                 }
                                 res = ws_sink.send(Message::Pong(payload)) => res,
@@ -792,14 +817,13 @@ async fn run_ws_worker(shared: Arc<SharedState>, mut shutdown_rx: watch::Receive
                                 connection_alive = false;
                             }
                         }
-                        Some(Ok(Message::Pong(_))) => {}
-                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                        Some(Ok(Message::Close(_)) | Err(_)) | None => {
                             connection_alive = false;
                         }
                         _ => {}
                     }
                 }
-                _ = &mut wake_fut => {
+                () = &mut wake_fut => {
                     // Loop immediately to flush newly enqueued frames.
                 }
             }
@@ -885,7 +909,7 @@ fn handle_server_frame(shared: &SharedState, frame: ServerFrame) {
         ServerFrame::Reject { seq: Some(seq), .. } => {
             let mut became_empty = false;
             if let Ok(mut state) = shared.outbox.lock() {
-                state.outbox.retain(|f| f.seq != seq);
+                state.outbox.retain(|frame| frame.seq != seq);
                 became_empty = state.outbox.is_empty();
             }
             if became_empty {
