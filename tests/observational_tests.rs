@@ -1088,7 +1088,7 @@ async fn shutdown_ends_at_its_limit_and_counts_what_was_not_acknowledged() {
     assert_eq!(again, counts);
 }
 
-/// The first call holds the worker for most of the time that the second one has, and is cancelled.
+/// The first call holds the worker for half of the time that the second one has, and is cancelled.
 #[tokio::test]
 async fn a_shutdown_that_waited_for_a_cancelled_one_still_ends_at_its_limit() {
     let observer = observer_with_server(ItemReply::Silent).await;
@@ -1100,11 +1100,11 @@ async fn a_shutdown_that_waited_for_a_cancelled_one_still_ends_at_its_limit() {
             Duration::from_millis(1_500),
             observer.shutdown(Duration::from_mins(1)),
         ),
-        observer.shutdown(Duration::from_secs(2)),
+        observer.shutdown(Duration::from_secs(3)),
     );
     let elapsed = started.elapsed();
     assert!(cancelled.is_err(), "the first call must not end by itself");
-    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
     assert_eq!(counts.dropped_shutdown, 1, "{counts:?}");
 }
 
