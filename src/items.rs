@@ -205,42 +205,164 @@ fn infer_text_location(payload: &Value) -> (Option<String>, Option<String>) {
     }
 }
 
+fn parse_known_role(role: &str) -> Option<(&'static str, ItemRole)> {
+    match role.trim().to_ascii_lowercase().as_str() {
+        "system" => Some(("system", ItemRole::System)),
+        "developer" => Some(("developer", ItemRole::System)),
+        "user" => Some(("user", ItemRole::User)),
+        "assistant" => Some(("assistant", ItemRole::Assistant)),
+        "tool" => Some(("tool", ItemRole::Tool)),
+        "toolresult" => Some(("toolresult", ItemRole::Tool)),
+        "tool_result" => Some(("tool_result", ItemRole::Tool)),
+        _ => None,
+    }
+}
+
+fn parse_known_category(category: &str) -> Option<(&'static str, ItemKind, ItemRole)> {
+    match category.trim().to_ascii_lowercase().as_str() {
+        "message" => Some(("message", ItemKind::Message, ItemRole::User)),
+        "user_message" => Some(("user_message", ItemKind::Message, ItemRole::User)),
+        "assistant_message" => Some(("assistant_message", ItemKind::Message, ItemRole::Assistant)),
+        "system_message" => Some(("system_message", ItemKind::Message, ItemRole::System)),
+        "reasoning" => Some(("reasoning", ItemKind::Reasoning, ItemRole::Assistant)),
+        "thinking" => Some(("thinking", ItemKind::Reasoning, ItemRole::Assistant)),
+        "tool_call" => Some(("tool_call", ItemKind::ToolCall, ItemRole::Assistant)),
+        "toolcall" => Some(("toolcall", ItemKind::ToolCall, ItemRole::Assistant)),
+        "tool_result" => Some(("tool_result", ItemKind::ToolResult, ItemRole::Tool)),
+        "toolresult" => Some(("toolresult", ItemKind::ToolResult, ItemRole::Tool)),
+        "compaction" => Some(("compaction", ItemKind::Compaction, ItemRole::User)),
+        "compaction_summary" => Some(("compaction_summary", ItemKind::Compaction, ItemRole::User)),
+        _ => None,
+    }
+}
+
+fn canonical_known_content_part_type(part_type: &str) -> Option<&'static str> {
+    match part_type {
+        "text" => Some("text"),
+        "thinking" => Some("thinking"),
+        "reasoning" => Some("reasoning"),
+        "tool_use" => Some("tool_use"),
+        "tool_call" => Some("tool_call"),
+        "tool_result" => Some("tool_result"),
+        "image" => Some("image"),
+        "image_url" => Some("image_url"),
+        _ => None,
+    }
+}
+
+fn canonical_known_envelope_type(envelope_type: &str) -> Option<&'static str> {
+    parse_known_category(envelope_type)
+        .map(|(canonical, _, _)| canonical)
+        .or_else(|| canonical_known_content_part_type(envelope_type))
+        .or_else(|| (envelope_type == "other").then_some("other"))
+}
+
+fn is_reserved_envelope_key(key: &str) -> bool {
+    matches!(
+        key,
+        "role"
+            | "category"
+            | "text"
+            | "thinking"
+            | "summary"
+            | "content"
+            | "type"
+            | "providerItemId"
+            | "provider_item_id"
+    )
+}
+
+fn is_reserved_content_part_key(key: &str) -> bool {
+    matches!(key, "type" | "text" | "thinking" | "summary")
+}
+
+fn mask_category(category: &str, masker: &UsernameMasker) -> String {
+    parse_known_category(category).map_or_else(
+        || masker.mask_text(category),
+        |(canonical, _, _)| canonical.to_owned(),
+    )
+}
+
+fn mask_content_part_object(
+    map: &Map<String, Value>,
+    masker: &UsernameMasker,
+) -> Map<String, Value> {
+    let mut out = Map::with_capacity(map.len());
+    for (key, value) in map {
+        if !is_reserved_content_part_key(key) {
+            out.insert(masker.mask_text(key), masker.mask_json(value));
+        }
+    }
+    for (key, value) in map {
+        if is_reserved_content_part_key(key) {
+            let masked_value = match (key.as_str(), value) {
+                ("type", Value::String(part_type)) => Value::String(
+                    canonical_known_content_part_type(part_type)
+                        .map_or_else(|| masker.mask_text(part_type), str::to_owned),
+                ),
+                _ => masker.mask_json(value),
+            };
+            out.insert(key.clone(), masked_value);
+        }
+    }
+    out
+}
+
+fn mask_content_parts(parts: &[Value], masker: &UsernameMasker) -> Value {
+    Value::Array(
+        parts
+            .iter()
+            .map(|part| match part {
+                Value::Object(map) => Value::Object(mask_content_part_object(map, masker)),
+                other => masker.mask_json(other),
+            })
+            .collect(),
+    )
+}
+
+fn mask_envelope_value(key: &str, value: &Value, masker: &UsernameMasker) -> Value {
+    match (key, value) {
+        ("role", Value::String(role)) => Value::String(parse_known_role(role).map_or_else(
+            || masker.mask_text(role),
+            |(canonical, _)| canonical.to_owned(),
+        )),
+        ("category", Value::String(category)) => Value::String(mask_category(category, masker)),
+        ("type", Value::String(envelope_type)) => Value::String(
+            canonical_known_envelope_type(envelope_type)
+                .map_or_else(|| masker.mask_text(envelope_type), str::to_owned),
+        ),
+        ("content", Value::Array(parts)) => mask_content_parts(parts, masker),
+        _ => masker.mask_json(value),
+    }
+}
+
+fn mask_envelope_object(map: &Map<String, Value>, masker: &UsernameMasker) -> Map<String, Value> {
+    let mut out = Map::with_capacity(map.len());
+    // Mask non-reserved keys first so a custom placeholder cannot overwrite a preserved
+    // protocol envelope key from the input.
+    for (key, value) in map {
+        if !is_reserved_envelope_key(key) {
+            out.insert(masker.mask_text(key), masker.mask_json(value));
+        }
+    }
+    for (key, value) in map {
+        if is_reserved_envelope_key(key) {
+            out.insert(key.clone(), mask_envelope_value(key, value, masker));
+        }
+    }
+    out
+}
+
 fn classify_category(category: &str, payload: &Value) -> (ItemKind, Option<ItemRole>) {
-    let lower = category.trim().to_ascii_lowercase();
-    let role_hint = payload
+    let inferred_role = payload
         .get("role")
         .and_then(Value::as_str)
-        .map(str::to_ascii_lowercase);
-    let inferred_role = match role_hint.as_deref() {
-        Some("system" | "developer") => Some(ItemRole::System),
-        Some("user") => Some(ItemRole::User),
-        Some("assistant") => Some(ItemRole::Assistant),
-        Some("tool" | "toolresult" | "tool_result") => Some(ItemRole::Tool),
-        _ => None,
-    };
+        .and_then(parse_known_role)
+        .map(|(_, role)| role);
 
-    match lower.as_str() {
-        "message" | "user_message" => (ItemKind::Message, inferred_role.or(Some(ItemRole::User))),
-        "assistant_message" => (
-            ItemKind::Message,
-            inferred_role.or(Some(ItemRole::Assistant)),
-        ),
-        "system_message" => (ItemKind::Message, inferred_role.or(Some(ItemRole::System))),
-        "reasoning" | "thinking" => (
-            ItemKind::Reasoning,
-            inferred_role.or(Some(ItemRole::Assistant)),
-        ),
-        "tool_call" | "toolcall" => (
-            ItemKind::ToolCall,
-            inferred_role.or(Some(ItemRole::Assistant)),
-        ),
-        "tool_result" | "toolresult" => {
-            (ItemKind::ToolResult, inferred_role.or(Some(ItemRole::Tool)))
-        }
-        "compaction" | "compaction_summary" => {
-            (ItemKind::Compaction, inferred_role.or(Some(ItemRole::User)))
-        }
-        _ => (ItemKind::Other, inferred_role),
+    match parse_known_category(category) {
+        Some((_, kind, default_role)) => (kind, inferred_role.or(Some(default_role))),
+        None => (ItemKind::Other, inferred_role),
     }
 }
 
@@ -273,22 +395,32 @@ impl ItemSpec {
 
     /// Normalize and username-mask an OMS [`TrajectoryEvent`] into a content-addressed `UUIDv8` [`ItemSpec`].
     pub fn from_trajectory_event(event: &TrajectoryEvent, masker: &UsernameMasker) -> Self {
-        let masked_payload = masker.mask_json(&event.redacted_payload_json);
-        let masked_category = masker.mask_text(&event.category);
-        let (kind, role) = classify_category(&masked_category, &masked_payload);
+        // Classify BEFORE masking: `ItemKind` and `ItemRole` are closed enums that cannot
+        // leak the OS username, whereas masking first corrupts protocol tokens when the
+        // username matches a category, role, or envelope key (such as `"user"`).
+        let (kind, role) = classify_category(&event.category, &event.redacted_payload_json);
+        let normalized_category = mask_category(&event.category, masker);
 
         // Normalize into a stable object payload carrying category + masked payload so
         // identical content hashes to the exact same UUIDv8 across reconnects and retries.
-        let payload = match masked_payload {
-            Value::Object(mut map) => {
-                map.entry("category".to_owned())
-                    .or_insert_with(|| Value::String(masked_category));
+        let payload = match &event.redacted_payload_json {
+            Value::Object(map) => {
+                let mut masked_map = mask_envelope_object(map, masker);
+                masked_map
+                    .entry("category".to_owned())
+                    .or_insert_with(|| Value::String(normalized_category));
+                Value::Object(masked_map)
+            }
+            Value::Array(parts) => {
+                let mut map = Map::new();
+                map.insert("category".to_owned(), Value::String(normalized_category));
+                map.insert("content".to_owned(), mask_content_parts(parts, masker));
                 Value::Object(map)
             }
             other => {
                 let mut map = Map::new();
-                map.insert("category".to_owned(), Value::String(masked_category));
-                map.insert("content".to_owned(), other);
+                map.insert("category".to_owned(), Value::String(normalized_category));
+                map.insert("content".to_owned(), masker.mask_json(other));
                 Value::Object(map)
             }
         };
