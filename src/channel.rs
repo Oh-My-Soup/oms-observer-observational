@@ -486,12 +486,23 @@ impl ObservationalObserver {
     /// Wait up to `timeout` for all currently queued frames to be acknowledged and drained.
     /// Returns `true` if the outbox became empty before `timeout`.
     pub async fn wait_drained(&self, timeout: Duration) -> bool {
+        self.wait_drained_with_hook(timeout, || {}).await
+    }
+
+    async fn wait_drained_with_hook(
+        &self,
+        timeout: Duration,
+        mut after_outbox_check: impl FnMut(),
+    ) -> bool {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let notified = self.inner.shared.drained_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.outbox_len() == 0 {
                 return true;
             }
+            after_outbox_check();
             let now = tokio::time::Instant::now();
             if now >= deadline {
                 return false;
@@ -579,5 +590,111 @@ impl TrajectoryObserver for ObservationalObserver {
     async fn observe(&self, event: TrajectoryEvent) -> Result<(), SdkError> {
         let _ = self.observe_non_blocking(event);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::items::{ItemKind, ItemRole};
+
+    fn offline_observer() -> ObservationalObserver {
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let shared = Arc::new(SharedState {
+            config: ObserverConfig {
+                ws_url: "ws://127.0.0.1:0".to_owned(),
+                max_outbox_frames: 16,
+                username_to_mask: "alice".to_owned(),
+                initial_backoff_ms: 50,
+                max_backoff_ms: 1_000,
+            },
+            overflow_policy: OverflowPolicy::DropOldest,
+            session_id: "session-wait-drained".to_owned(),
+            welcome_timeout: DEFAULT_WELCOME_TIMEOUT,
+            masker: UsernameMasker::new("alice"),
+            metrics: ObserverMetrics::default(),
+            outbox: Mutex::new(OutboxState {
+                next_seq: 1,
+                outbox: VecDeque::new(),
+                known_item_ids: BoundedKnownIds::new(DEFAULT_MAX_KNOWN_ITEM_IDS),
+                closed: false,
+            }),
+            wake_tx: Notify::new(),
+            drained_notify: Notify::new(),
+        });
+        ObservationalObserver {
+            inner: Arc::new(ObserverInner {
+                shared,
+                shutdown_tx,
+                worker_handle: tokio::sync::Mutex::new(None),
+            }),
+        }
+    }
+
+    fn enqueue_dummy_frame(observer: &ObservationalObserver, seq: u64) {
+        let item = ItemSpec {
+            id: Uuid::from_u128(u128::from(seq)),
+            kind: ItemKind::Message,
+            role: Some(ItemRole::User),
+            payload: serde_json::json!({ "text": format!("frame-{seq}") }),
+            text_path: None,
+            text_override: None,
+            provider_item_id: None,
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+        };
+        if let Ok(mut state) = observer.inner.shared.outbox.lock() {
+            state.outbox.push_back(QueuedFrame { seq, item });
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_drained_does_not_lose_notify_waiters_between_outbox_check_and_await() {
+        let observer = offline_observer();
+        enqueue_dummy_frame(&observer, 1);
+
+        let shared = Arc::clone(&observer.inner.shared);
+        let started = tokio::time::Instant::now();
+        let became_empty = observer
+            .wait_drained_with_hook(Duration::from_secs(5), || {
+                // Simulate the WebSocket worker draining the final Ack and calling
+                // `notify_waiters()` after `outbox_len() == 0` returned false and before
+                // `timeout(remaining, notified).await` begins polling.
+                if let Ok(mut state) = shared.outbox.lock() {
+                    state.outbox.clear();
+                }
+                shared.drained_notify.notify_waiters();
+            })
+            .await;
+
+        assert!(became_empty);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "wait_drained stalled for {:?} after losing drained_notify wakeup",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wait_drained_wakes_promptly_under_concurrent_notify_waiters() {
+        let observer = offline_observer();
+        let started = tokio::time::Instant::now();
+        for seq in 1_u64..=40 {
+            enqueue_dummy_frame(&observer, seq);
+            let shared = Arc::clone(&observer.inner.shared);
+            let worker = tokio::spawn(async move {
+                if let Ok(mut state) = shared.outbox.lock() {
+                    state.outbox.clear();
+                }
+                shared.drained_notify.notify_waiters();
+            });
+            let became_empty = observer.wait_drained(Duration::from_secs(5)).await;
+            assert!(worker.await.is_ok());
+            assert!(became_empty, "iteration {seq} timed out");
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "concurrent wait_drained took too long: {:?}",
+            started.elapsed()
+        );
     }
 }
