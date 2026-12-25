@@ -14,7 +14,7 @@ use oms_contracts::{
     CapabilitySpec, ModuleManifest, NetworkProtocol, SessionId, TrajectoryEvent, TurnId,
 };
 use oms_observer_observational::{
-    ClientFrame, DEFAULT_MAX_KNOWN_ITEM_IDS, DEFAULT_WELCOME_TIMEOUT, ItemKind, ItemSpec,
+    ClientFrame, DEFAULT_MAX_KNOWN_ITEM_IDS, DEFAULT_WELCOME_TIMEOUT, ItemKind, ItemRole, ItemSpec,
     ObservationalObserver, ObserveOutcome, ObserverConfig, OverflowPolicy, ServerFrame,
     UsernameMasker, canonical_json, content_addressed_item_id, derive_placeholder,
     uuidv8_from_sha256,
@@ -1199,4 +1199,417 @@ async fn a_server_that_never_answers_the_handshake_does_not_block_the_next_attem
     assert_eq!(observer.metrics_snapshot().acked, 1);
     observer.shutdown(Duration::from_secs(2)).await;
     server.abort();
+}
+
+#[test]
+fn fallback_user_username_preserves_classification_envelope_and_item_id() {
+    let user_masker = UsernameMasker::new("user");
+    let baseline_masker = UsernameMasker::new("alice");
+    let placeholder = user_masker.placeholder();
+
+    let clean_event = make_event(
+        3_001,
+        "user_message",
+        json!({
+            "role": "user",
+            "text": "hello world",
+            "entry_id": 1,
+        }),
+    );
+    let baseline_spec = ItemSpec::from_trajectory_event(&clean_event, &baseline_masker);
+    let user_spec = ItemSpec::from_trajectory_event(&clean_event, &user_masker);
+
+    assert_eq!(user_spec.kind, ItemKind::Message);
+    assert_eq!(user_spec.role, Some(ItemRole::User));
+    assert_eq!(user_spec.text_path.as_deref(), Some("$.text"));
+    assert_eq!(user_spec.text_override, None);
+    assert_eq!(user_spec.payload["category"], json!("user_message"));
+    assert_eq!(user_spec.payload["role"], json!("user"));
+    assert_eq!(
+        user_spec.id, baseline_spec.id,
+        "username `user` must produce the exact same content-addressed item ID as unrelated usernames"
+    );
+
+    // User-authored text and non-reserved keys containing `user` are still masked.
+    let event_with_path = make_event(
+        3_002,
+        "user_message",
+        json!({
+            "role": "user",
+            "text": "inspect /home/user/repo",
+            "user_workspace": "/home/user/workspace",
+            "entry_id": 2,
+        }),
+    );
+    let masked_spec = ItemSpec::from_trajectory_event(&event_with_path, &user_masker);
+    assert_eq!(masked_spec.kind, ItemKind::Message);
+    assert_eq!(masked_spec.role, Some(ItemRole::User));
+    assert_eq!(masked_spec.text_path.as_deref(), Some("$.text"));
+    assert_eq!(masked_spec.payload["category"], json!("user_message"));
+    assert_eq!(masked_spec.payload["role"], json!("user"));
+    assert_eq!(
+        masked_spec.payload["text"],
+        json!(format!("inspect /home/{placeholder}/repo"))
+    );
+    assert!(masked_spec.payload.get("user_workspace").is_none());
+    assert_eq!(
+        masked_spec.payload[format!("{placeholder}_workspace")],
+        json!(format!("/home/{placeholder}/workspace"))
+    );
+}
+
+#[test]
+fn protocol_substring_usernames_preserve_classification_text_paths_and_provider_ids() {
+    // `ro` matches `role`.
+    let role_masker = UsernameMasker::new("ro");
+    let role_spec = ItemSpec::from_trajectory_event(
+        &make_event(
+            3_101,
+            "user_message",
+            json!({"role": "user", "text": "at /home/ro/app"}),
+        ),
+        &role_masker,
+    );
+    assert_eq!(role_spec.kind, ItemKind::Message);
+    assert_eq!(role_spec.role, Some(ItemRole::User));
+    assert_eq!(role_spec.payload["role"], json!("user"));
+    assert_eq!(
+        role_spec.payload["text"],
+        json!(format!("at /home/{}/app", role_masker.placeholder()))
+    );
+
+    // `al` matches `tool_call`.
+    let call_masker = UsernameMasker::new("al");
+    let call_spec = ItemSpec::from_trajectory_event(
+        &make_event(
+            3_102,
+            "tool_call",
+            json!({
+                "role": "assistant",
+                "tool_name": "read_file",
+                "arguments": {"path": "/home/al/Cargo.toml"},
+                "providerItemId": "item_xyz",
+            }),
+        ),
+        &call_masker,
+    );
+    assert_eq!(call_spec.kind, ItemKind::ToolCall);
+    assert_eq!(call_spec.role, Some(ItemRole::Assistant));
+    assert_eq!(call_spec.payload["category"], json!("tool_call"));
+    assert_eq!(call_spec.provider_item_id.as_deref(), Some("item_xyz"));
+    assert_eq!(
+        call_spec.payload["arguments"]["path"],
+        json!(format!("/home/{}/Cargo.toml", call_masker.placeholder()))
+    );
+
+    // `sage` matches `assistant_message` and `message`.
+    let sage_masker = UsernameMasker::new("sage");
+    let sage_spec = ItemSpec::from_trajectory_event(
+        &make_event(
+            3_103,
+            "assistant_message",
+            json!({"role": "assistant", "text": "hello /home/sage"}),
+        ),
+        &sage_masker,
+    );
+    assert_eq!(sage_spec.kind, ItemKind::Message);
+    assert_eq!(sage_spec.role, Some(ItemRole::Assistant));
+    assert_eq!(sage_spec.payload["category"], json!("assistant_message"));
+    assert_eq!(sage_spec.text_path.as_deref(), Some("$.text"));
+    assert_eq!(
+        sage_spec.payload["text"],
+        json!(format!("hello /home/{}", sage_masker.placeholder()))
+    );
+
+    // `text` matches top-level `text`, content-part `text` key, and content-part `type: "text"`.
+    let text_masker = UsernameMasker::new("text");
+    let text_placeholder = text_masker.placeholder();
+    let top_text_spec = ItemSpec::from_trajectory_event(
+        &make_event(
+            3_104,
+            "user_message",
+            json!({"role": "user", "text": "read /home/text/notes.md"}),
+        ),
+        &text_masker,
+    );
+    assert_eq!(top_text_spec.text_path.as_deref(), Some("$.text"));
+    assert_eq!(
+        top_text_spec.payload["text"],
+        json!(format!("read /home/{text_placeholder}/notes.md"))
+    );
+
+    let single_part_spec = ItemSpec::from_trajectory_event(
+        &make_event(
+            3_105,
+            "assistant_message",
+            json!({
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "see /home/text/one.rs"}
+                ],
+            }),
+        ),
+        &text_masker,
+    );
+    assert_eq!(
+        single_part_spec.text_path.as_deref(),
+        Some("$.content[0].text")
+    );
+    assert_eq!(single_part_spec.text_override, None);
+    assert_eq!(
+        single_part_spec.payload["content"][0]["type"],
+        json!("text")
+    );
+    assert_eq!(
+        single_part_spec.payload["content"][0]["text"],
+        json!(format!("see /home/{text_placeholder}/one.rs"))
+    );
+
+    let multi_part_spec = ItemSpec::from_trajectory_event(
+        &make_event(
+            3_106,
+            "assistant_message",
+            json!({
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "first /home/text/a"},
+                    {"type": "text", "text": "second /home/text/b"},
+                ],
+            }),
+        ),
+        &text_masker,
+    );
+    assert_eq!(multi_part_spec.text_path, None);
+    assert_eq!(
+        multi_part_spec.text_override.as_deref(),
+        Some(
+            format!("first /home/{text_placeholder}/a\nsecond /home/{text_placeholder}/b").as_str()
+        )
+    );
+
+    // `ty` matches `type` key in content parts.
+    let type_masker = UsernameMasker::new("ty");
+    let type_spec = ItemSpec::from_trajectory_event(
+        &make_event(
+            3_107,
+            "assistant_message",
+            json!({
+                "role": "assistant",
+                "content": [{"type": "text", "text": "dir /home/ty"}],
+            }),
+        ),
+        &type_masker,
+    );
+    assert_eq!(type_spec.text_path.as_deref(), Some("$.content[0].text"));
+    assert_eq!(
+        type_spec.payload["content"][0]["text"],
+        json!(format!("dir /home/{}", type_masker.placeholder()))
+    );
+
+    // `think`, `sum`, `con`, `cat`, and `id` match `thinking`, `summary`, `content`, `category`,
+    // `providerItemId`, and `provider_item_id`.
+    let think_masker = UsernameMasker::new("think");
+    let think_spec = ItemSpec::from_trajectory_event(
+        &make_event(
+            3_108,
+            "thinking",
+            json!({"role": "assistant", "thinking": "check /home/think/src"}),
+        ),
+        &think_masker,
+    );
+    assert_eq!(think_spec.kind, ItemKind::Reasoning);
+    assert_eq!(think_spec.role, Some(ItemRole::Assistant));
+    assert_eq!(think_spec.text_path.as_deref(), Some("$.thinking"));
+    assert_eq!(think_spec.payload["category"], json!("thinking"));
+    assert_eq!(
+        think_spec.payload["thinking"],
+        json!(format!("check /home/{}/src", think_masker.placeholder()))
+    );
+
+    let sum_masker = UsernameMasker::new("sum");
+    let sum_spec = ItemSpec::from_trajectory_event(
+        &make_event(
+            3_109,
+            "compaction_summary",
+            json!({"role": "user", "summary": "compact /home/sum/log"}),
+        ),
+        &sum_masker,
+    );
+    assert_eq!(sum_spec.kind, ItemKind::Compaction);
+    assert_eq!(sum_spec.role, Some(ItemRole::User));
+    assert_eq!(sum_spec.text_path.as_deref(), Some("$.summary"));
+    assert_eq!(sum_spec.payload["category"], json!("compaction_summary"));
+    assert_eq!(
+        sum_spec.payload["summary"],
+        json!(format!("compact /home/{}/log", sum_masker.placeholder()))
+    );
+
+    let content_masker = UsernameMasker::new("con");
+    let content_spec = ItemSpec::from_trajectory_event(
+        &make_event(
+            3_110,
+            "system_message",
+            json!({"role": "system", "content": "sys /home/con/cfg"}),
+        ),
+        &content_masker,
+    );
+    assert_eq!(content_spec.kind, ItemKind::Message);
+    assert_eq!(content_spec.role, Some(ItemRole::System));
+    assert_eq!(content_spec.text_path.as_deref(), Some("$.content"));
+    assert_eq!(
+        content_spec.payload["content"],
+        json!(format!("sys /home/{}/cfg", content_masker.placeholder()))
+    );
+
+    let cat_masker = UsernameMasker::new("cat");
+    let cat_spec = ItemSpec::from_trajectory_event(
+        &make_event(
+            3_111,
+            "tool_result",
+            json!({"category": "tool_result", "role": "tool", "text": "ok /home/cat"}),
+        ),
+        &cat_masker,
+    );
+    assert_eq!(cat_spec.kind, ItemKind::ToolResult);
+    assert_eq!(cat_spec.role, Some(ItemRole::Tool));
+    assert_eq!(cat_spec.payload["category"], json!("tool_result"));
+    assert_eq!(
+        cat_spec.payload.as_object().map(serde_json::Map::len),
+        Some(3),
+        "existing `category` key must not be duplicated when username matches a substring of `category`"
+    );
+
+    let id_masker = UsernameMasker::new("id");
+    let camel_provider_spec = ItemSpec::from_trajectory_event(
+        &make_event(
+            3_112,
+            "tool_call",
+            json!({
+                "role": "assistant",
+                "providerItemId": "call_999",
+                "arguments": {"path": "/home/id/file"},
+            }),
+        ),
+        &id_masker,
+    );
+    assert_eq!(
+        camel_provider_spec.provider_item_id.as_deref(),
+        Some("call_999")
+    );
+    assert_eq!(
+        camel_provider_spec.payload["arguments"]["path"],
+        json!(format!("/home/{}/file", id_masker.placeholder()))
+    );
+
+    let snake_provider_spec = ItemSpec::from_trajectory_event(
+        &make_event(
+            3_113,
+            "tool_result",
+            json!({
+                "role": "tool",
+                "provider_item_id": "call_888",
+                "text": "done /home/id/out",
+            }),
+        ),
+        &id_masker,
+    );
+    assert_eq!(
+        snake_provider_spec.provider_item_id.as_deref(),
+        Some("call_888")
+    );
+    assert_eq!(
+        snake_provider_spec.payload["text"],
+        json!(format!("done /home/{}/out", id_masker.placeholder()))
+    );
+}
+
+#[test]
+fn unknown_category_role_and_type_values_still_mask_username() {
+    let masker = UsernameMasker::new("user");
+    let placeholder = masker.placeholder();
+
+    let custom_spec = ItemSpec::from_trajectory_event(
+        &make_event(
+            3_201,
+            "user_private_event",
+            json!({
+                "role": "user_admin",
+                "type": "user_custom",
+                "content": [
+                    {
+                        "type": "user_widget",
+                        "user_note": "owned by user",
+                        "text": "body for user",
+                    }
+                ],
+                "providerItemId": "item_for_user",
+            }),
+        ),
+        &masker,
+    );
+
+    assert_eq!(custom_spec.kind, ItemKind::Other);
+    assert_eq!(custom_spec.role, None);
+    assert_eq!(custom_spec.text_path, None);
+    assert_eq!(
+        custom_spec.payload["category"],
+        json!(format!("{placeholder}_private_event"))
+    );
+    assert_eq!(
+        custom_spec.payload["role"],
+        json!(format!("{placeholder}_admin"))
+    );
+    assert_eq!(
+        custom_spec.payload["type"],
+        json!(format!("{placeholder}_custom"))
+    );
+    assert_eq!(
+        custom_spec.payload["content"][0]["type"],
+        json!(format!("{placeholder}_widget"))
+    );
+    assert!(custom_spec.payload["content"][0].get("user_note").is_none());
+    assert_eq!(
+        custom_spec.payload["content"][0][format!("{placeholder}_note")],
+        json!(format!("owned by {placeholder}"))
+    );
+    assert_eq!(
+        custom_spec.payload["content"][0]["text"],
+        json!(format!("body for {placeholder}"))
+    );
+    assert_eq!(
+        custom_spec.provider_item_id.as_deref(),
+        Some(format!("item_for_{placeholder}").as_str())
+    );
+
+    // Non-object array payload wrapped into `content` also preserves content-part structure.
+    let text_masker = UsernameMasker::new("text");
+    let array_spec = ItemSpec::from_trajectory_event(
+        &make_event(
+            3_202,
+            "message",
+            json!([{"type": "text", "text": "array /home/text/doc"}]),
+        ),
+        &text_masker,
+    );
+    assert_eq!(array_spec.kind, ItemKind::Message);
+    assert_eq!(array_spec.role, Some(ItemRole::User));
+    assert_eq!(array_spec.text_path.as_deref(), Some("$.content[0].text"));
+    assert_eq!(
+        array_spec.payload["content"][0]["text"],
+        json!(format!("array /home/{}/doc", text_masker.placeholder()))
+    );
+
+    // A synthetic placeholder colliding with a reserved key must not overwrite that envelope key.
+    let colliding_masker = UsernameMasker::with_placeholder("secret", "role");
+    let colliding_spec = ItemSpec::from_trajectory_event(
+        &make_event(
+            3_203,
+            "user_message",
+            json!({"role": "user", "secret": "value", "text": "hi"}),
+        ),
+        &colliding_masker,
+    );
+    assert_eq!(colliding_spec.kind, ItemKind::Message);
+    assert_eq!(colliding_spec.role, Some(ItemRole::User));
+    assert_eq!(colliding_spec.payload["role"], json!("user"));
 }
