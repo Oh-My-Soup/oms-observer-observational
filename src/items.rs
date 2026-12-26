@@ -1,5 +1,9 @@
 //! RFC 9562 `UUIDv8` content-addressed `ItemSpec` normalization
 //! (parity with `items.ts` and `protocol.ts` of the TypeScript plugin `observational`).
+//!
+//! Normalizes [`TrajectoryEvent`] payloads with mandatory pre-egress `oms-redaction-kernel`
+//! secret scrubbing (`CS-55`) and deterministic OS-username masking BEFORE deriving the
+//! content-addressed `UUIDv8` item identifier.
 
 use std::collections::BTreeMap;
 
@@ -9,7 +13,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::mask::UsernameMasker;
+use crate::mask::{REDACTED_MARKER, SecretScrubber, UsernameMasker};
 
 /// Observational ingest item kind (matches `protocol.ts` `ItemKind`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -66,10 +70,6 @@ pub struct ItemSpec {
 /// Serialize a JSON value canonically with recursively sorted object keys and no extra whitespace.
 ///
 /// Ensures identical semantic JSON objects hash identically regardless of key insertion order.
-#[expect(
-    clippy::expect_used,
-    reason = "serializing a string to JSON in memory cannot fail"
-)]
 pub fn canonical_json(value: &Value) -> String {
     match value {
         Value::Null => "null".to_owned(),
@@ -81,7 +81,7 @@ pub fn canonical_json(value: &Value) -> String {
             }
         }
         Value::Number(number) => number.to_string(),
-        Value::String(text) => serde_json::to_string(text).expect("string JSON serialization"),
+        Value::String(text) => serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_owned()),
         Value::Array(items) => {
             let parts: Vec<String> = items.iter().map(canonical_json).collect();
             format!("[{}]", parts.join(","))
@@ -93,7 +93,7 @@ pub fn canonical_json(value: &Value) -> String {
                 .map(|(key, child)| {
                     format!(
                         "{}:{}",
-                        serde_json::to_string(key).expect("key JSON serialization"),
+                        serde_json::to_string(key).unwrap_or_else(|_| "\"\"".to_owned()),
                         canonical_json(child)
                     )
                 })
@@ -143,16 +143,28 @@ pub fn format_unix_ms_iso8601(unix_ms: u64) -> String {
     let second = secs_of_day % 60;
 
     // Howard Hinnant's civil-from-days algorithm (exact proleptic Gregorian UTC calendar).
-    let z = days_since_epoch + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
+    let z_days = days_since_epoch.saturating_add(719_468);
+    let era = if z_days >= 0 {
+        z_days
+    } else {
+        z_days.saturating_sub(146_096)
+    } / 146_097;
+    let doe = z_days.saturating_sub(era.saturating_mul(146_097)) as u64;
     let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if month <= 2 { y + 1 } else { y };
+    let year_base = (yoe as i64).saturating_add(era.saturating_mul(400));
+    let doy = doe.saturating_sub(365 * yoe + yoe / 4 - yoe / 100);
+    let month_prime = (5 * doy + 2) / 153;
+    let day = doy.saturating_sub((153 * month_prime + 2) / 5) + 1;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime.saturating_sub(9)
+    };
+    let year = if month <= 2 {
+        year_base.saturating_add(1)
+    } else {
+        year_base
+    };
 
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
 }
@@ -276,9 +288,14 @@ fn is_reserved_content_part_key(key: &str) -> bool {
     matches!(key, "type" | "text" | "thinking" | "summary")
 }
 
-fn mask_category(category: &str, masker: &UsernameMasker) -> String {
+fn mask_category(category: &str, masker: &UsernameMasker, scrubber: &SecretScrubber) -> String {
     parse_known_category(category).map_or_else(
-        || masker.mask_text(category),
+        || {
+            let cleaned = scrubber
+                .scrub_str(category)
+                .unwrap_or_else(|_| REDACTED_MARKER.to_owned());
+            masker.mask_text(&cleaned)
+        },
         |(canonical, _, _)| canonical.to_owned(),
     )
 }
@@ -320,13 +337,20 @@ fn mask_content_parts(parts: &[Value], masker: &UsernameMasker) -> Value {
     )
 }
 
-fn mask_envelope_value(key: &str, value: &Value, masker: &UsernameMasker) -> Value {
+fn mask_envelope_value(
+    key: &str,
+    value: &Value,
+    masker: &UsernameMasker,
+    scrubber: &SecretScrubber,
+) -> Value {
     match (key, value) {
         ("role", Value::String(role)) => Value::String(parse_known_role(role).map_or_else(
             || masker.mask_text(role),
             |(canonical, _)| canonical.to_owned(),
         )),
-        ("category", Value::String(category)) => Value::String(mask_category(category, masker)),
+        ("category", Value::String(category)) => {
+            Value::String(mask_category(category, masker, scrubber))
+        }
         ("type", Value::String(envelope_type)) => Value::String(
             canonical_known_envelope_type(envelope_type)
                 .map_or_else(|| masker.mask_text(envelope_type), str::to_owned),
@@ -336,7 +360,11 @@ fn mask_envelope_value(key: &str, value: &Value, masker: &UsernameMasker) -> Val
     }
 }
 
-fn mask_envelope_object(map: &Map<String, Value>, masker: &UsernameMasker) -> Map<String, Value> {
+fn mask_envelope_object(
+    map: &Map<String, Value>,
+    masker: &UsernameMasker,
+    scrubber: &SecretScrubber,
+) -> Map<String, Value> {
     let mut out = Map::with_capacity(map.len());
     // Mask non-reserved keys first so a custom placeholder cannot overwrite a preserved
     // protocol envelope key from the input.
@@ -347,7 +375,10 @@ fn mask_envelope_object(map: &Map<String, Value>, masker: &UsernameMasker) -> Ma
     }
     for (key, value) in map {
         if is_reserved_envelope_key(key) {
-            out.insert(key.clone(), mask_envelope_value(key, value, masker));
+            out.insert(
+                key.clone(),
+                mask_envelope_value(key, value, masker, scrubber),
+            );
         }
     }
     out
@@ -393,34 +424,52 @@ impl ItemSpec {
         }
     }
 
-    /// Normalize and username-mask an OMS [`TrajectoryEvent`] into a content-addressed `UUIDv8` [`ItemSpec`].
+    /// Normalize, secret-scrub via `oms-redaction-kernel`, and username-mask an OMS
+    /// [`TrajectoryEvent`] into a content-addressed `UUIDv8` [`ItemSpec`].
     pub fn from_trajectory_event(event: &TrajectoryEvent, masker: &UsernameMasker) -> Self {
-        // Classify BEFORE masking: `ItemKind` and `ItemRole` are closed enums that cannot
-        // leak the OS username, whereas masking first corrupts protocol tokens when the
-        // username matches a category, role, or envelope key (such as `"user"`).
-        let (kind, role) = classify_category(&event.category, &event.redacted_payload_json);
-        let normalized_category = mask_category(&event.category, masker);
+        Self::from_trajectory_event_with_scrubber(event, masker, &SecretScrubber::new())
+    }
 
-        // Normalize into a stable object payload carrying category + masked payload so
-        // identical content hashes to the exact same UUIDv8 across reconnects and retries.
-        let payload = match &event.redacted_payload_json {
-            Value::Object(map) => {
-                let mut masked_map = mask_envelope_object(map, masker);
+    /// Normalize, secret-scrub using an explicit [`SecretScrubber`] (`oms-redaction-kernel`),
+    /// and username-mask an OMS [`TrajectoryEvent`] into a content-addressed `UUIDv8` [`ItemSpec`].
+    pub fn from_trajectory_event_with_scrubber(
+        event: &TrajectoryEvent,
+        masker: &UsernameMasker,
+        scrubber: &SecretScrubber,
+    ) -> Self {
+        // Classify BEFORE masking/scrubbing: `ItemKind` and `ItemRole` are closed enums that
+        // cannot leak secrets or usernames, whereas masking first corrupts protocol tokens when
+        // the username matches a category, role, or envelope key (such as `"user"`).
+        let (kind, role) = classify_category(&event.category, &event.redacted_payload_json);
+        let normalized_category = mask_category(&event.category, masker, scrubber);
+
+        // Scrub secrets through `oms-redaction-kernel` FIRST (failing closed if scrubbing fails),
+        // then mask OS username occurrences before deriving the content-addressed UUIDv8.
+        let payload = match scrubber.scrub_json(&event.redacted_payload_json) {
+            Ok(Value::Object(map)) => {
+                let mut masked_map = mask_envelope_object(&map, masker, scrubber);
                 masked_map
                     .entry("category".to_owned())
                     .or_insert_with(|| Value::String(normalized_category));
                 Value::Object(masked_map)
             }
-            Value::Array(parts) => {
+            Ok(Value::Array(parts)) => {
                 let mut map = Map::new();
                 map.insert("category".to_owned(), Value::String(normalized_category));
-                map.insert("content".to_owned(), mask_content_parts(parts, masker));
+                map.insert("content".to_owned(), mask_content_parts(&parts, masker));
                 Value::Object(map)
             }
-            other => {
+            Ok(other) => {
                 let mut map = Map::new();
                 map.insert("category".to_owned(), Value::String(normalized_category));
-                map.insert("content".to_owned(), masker.mask_json(other));
+                map.insert("content".to_owned(), masker.mask_json(&other));
+                Value::Object(map)
+            }
+            Err(_) => {
+                // Fail closed: never emit unscrubbed payload bytes if bounded redaction fails.
+                let mut map = Map::new();
+                map.insert("category".to_owned(), Value::String(normalized_category));
+                map.insert("text".to_owned(), Value::String(REDACTED_MARKER.to_owned()));
                 Value::Object(map)
             }
         };

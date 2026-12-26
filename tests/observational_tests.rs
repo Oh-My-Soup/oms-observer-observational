@@ -1,5 +1,5 @@
 //! Comprehensive verification suite for `oms-observer-observational`
-//! (RFC-0001 v5 §4.4 Slot 2, §7 Phase 2).
+//! (RFC-0001 v5 §4.4 Slot 2).
 
 #![allow(clippy::let_underscore_must_use, reason = "test code")]
 
@@ -36,10 +36,10 @@ fn make_event(event_id: u64, category: &str, payload: Value) -> TrajectoryEvent 
     }
 }
 
-/// Test 1: Deterministic 3-word username masking across nested JSON strings & object keys
+/// Deterministic 3-word username masking across nested JSON strings & object keys
 /// (including home paths like `/home/<user>/...` and mixed-case variants).
 #[test]
-fn test_1_deterministic_username_masking_nested_json_and_keys() {
+fn deterministic_username_masking_scrubs_nested_json_and_keys() {
     let p1 = derive_placeholder("alice");
     let p2 = derive_placeholder("alice");
     assert_eq!(p1, p2, "placeholder derivation must be deterministic");
@@ -119,10 +119,10 @@ fn test_1_deterministic_username_masking_nested_json_and_keys() {
     assert_eq!(reparsed, scrubbed);
 }
 
-/// Test 2: RFC 9562 `UUIDv8` bit-level version (`8`) & variant (`0b10` / RFC 4122) compliance
+/// RFC 9562 `UUIDv8` bit-level version (`8`) & variant (`0b10` / RFC 4122) compliance
 /// + content-addressed determinism independent of JSON key order.
 #[test]
-fn test_2_rfc9562_uuidv8_compliance_and_content_addressing() {
+fn rfc9562_uuidv8_compliance_and_content_addressing_ignore_key_order() {
     let raw_id = uuidv8_from_sha256(b"oms-observational-test-vector");
     let bytes = raw_id.as_bytes();
 
@@ -201,7 +201,7 @@ struct ServerLog {
     conn2_items: Vec<(u64, Uuid)>,
 }
 
-/// Test 3: Live `tokio-tungstenite` loopback WebSocket server proving:
+/// Live `tokio-tungstenite` loopback WebSocket server proving:
 /// - `oms-module.toml` manifest validity with `NetworkConnect` capability
 /// - `welcome.knownItemIds` deduplication
 /// - username masking on the wire
@@ -210,7 +210,7 @@ struct ServerLog {
 /// - offline overflow dropping frames cleanly while incrementing `dropped_overflow`
 ///   without EVER blocking `observe()`.
 #[tokio::test]
-async fn test_3_live_ws_dedup_masking_ack_reconnect_replay_and_offline_overflow() {
+async fn live_ws_dedup_masking_ack_reconnect_replay_and_offline_overflow_work() {
     // 0. Validate oms-module.toml parses cleanly with NetworkConnect capability.
     let manifest =
         ModuleManifest::from_toml_str(include_str!("../oms-module.toml")).expect("valid manifest");
