@@ -12,6 +12,7 @@
 //!   contents, and error messages.
 
 mod secrets;
+mod tables;
 
 use std::{collections::HashSet, fmt};
 
@@ -21,9 +22,9 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-use self::secrets::{
-    compile_whole_secret_rules, extract_builtin_rules_bytes, extract_builtin_rules_str,
-    match_sensitive_key_suffix,
+use self::{
+    secrets::{compile_whole_secret_rules, extract_builtin_rules_bytes, extract_builtin_rules_str},
+    tables::match_sensitive_key_suffix,
 };
 use crate::{error::ObserverError, items::ItemSpec};
 
@@ -400,7 +401,8 @@ impl SecretScrubber {
     }
 
     /// Recursively scrub secrets across all JSON object keys and string values through
-    /// `oms-redaction-kernel`, including sensitive credential object fields.
+    /// `oms-redaction-kernel`, including sensitive credential object fields (strings, numbers,
+    /// arrays, and nested objects under sensitive keys).
     pub fn scrub_json(&self, value: &Value) -> Result<Value, ObserverError> {
         match value {
             Value::String(text) => Ok(Value::String(self.scrub_str(text)?)),
@@ -415,15 +417,10 @@ impl SecretScrubber {
                 let mut out = Map::with_capacity(map.len());
                 for (key, child) in map {
                     let scrubbed_key = self.scrub_str(key)?;
-                    let scrubbed_child = match child {
-                        Value::String(text)
-                            if is_sensitive_field_key(key)
-                                && !text.is_empty()
-                                && text.trim() != REDACTED_MARKER =>
-                        {
-                            Value::String(Self::redact_whole_field_value(text)?)
-                        }
-                        other => self.scrub_json(other)?,
+                    let scrubbed_child = if is_sensitive_field_key(key) {
+                        self.scrub_sensitive_json_value(child)?
+                    } else {
+                        self.scrub_json(child)?
                     };
                     out.insert(scrubbed_key, scrubbed_child);
                 }
@@ -433,10 +430,51 @@ impl SecretScrubber {
         }
     }
 
-    /// Scrub all secret material from an [`ItemSpec`] (`payload`, `text_override`,
-    /// `provider_item_id`) through `oms-redaction-kernel` before WebSocket egress.
+    /// Recursively redact string and number leaves beneath a sensitive JSON key via
+    /// `oms-redaction-kernel` (covering multi-value header arrays, numeric PINs/passwords,
+    /// and nested credential maps).
+    fn scrub_sensitive_json_value(&self, value: &Value) -> Result<Value, ObserverError> {
+        match value {
+            Value::String(text) => {
+                if text.is_empty() || text.trim() == REDACTED_MARKER {
+                    Ok(Value::String(text.clone()))
+                } else {
+                    Ok(Value::String(Self::redact_whole_field_value(text)?))
+                }
+            }
+            Value::Number(num) => {
+                let raw = num.to_string();
+                Ok(Value::String(Self::redact_whole_field_value(&raw)?))
+            }
+            Value::Array(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(self.scrub_sensitive_json_value(item)?);
+                }
+                Ok(Value::Array(out))
+            }
+            Value::Object(map) => {
+                let mut out = Map::with_capacity(map.len());
+                for (key, child) in map {
+                    out.insert(
+                        self.scrub_str(key)?,
+                        self.scrub_sensitive_json_value(child)?,
+                    );
+                }
+                Ok(Value::Object(out))
+            }
+            Value::Null | Value::Bool(_) => Ok(value.clone()),
+        }
+    }
+
+    /// Scrub all secret material from an [`ItemSpec`] (`payload`, `text_path`, `text_override`,
+    /// `provider_item_id`, `created_at`) through `oms-redaction-kernel` before WebSocket egress.
     pub fn scrub_item(&self, item: &ItemSpec) -> Result<ItemSpec, ObserverError> {
         let payload = self.scrub_json(&item.payload)?;
+        let text_path = match &item.text_path {
+            Some(path) => Some(self.scrub_str(path)?),
+            None => None,
+        };
         let text_override = match &item.text_override {
             Some(text) => Some(self.scrub_str(text)?),
             None => None,
@@ -445,15 +483,16 @@ impl SecretScrubber {
             Some(provider_id) => Some(self.scrub_str(provider_id)?),
             None => None,
         };
+        let created_at = self.scrub_str(&item.created_at)?;
         Ok(ItemSpec {
             id: item.id,
             kind: item.kind,
             role: item.role,
             payload,
-            text_path: item.text_path.clone(),
+            text_path,
             text_override,
             provider_item_id,
-            created_at: item.created_at.clone(),
+            created_at,
         })
     }
 

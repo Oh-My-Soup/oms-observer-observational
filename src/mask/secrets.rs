@@ -11,14 +11,22 @@
 //! - Compact 3-segment `JWT`s (`eyJ<header>.<payload>.<signature>`).
 //! - `Bearer`, `Basic`, and `Token` authorization headers (case-insensitive, multi-space/tab
 //!   separators, RFC 6750 `b64token` `'~'` support).
-//! - Sensitive JSON, key-value, environment, and HTTP header assignments.
+//! - Sensitive JSON (unescaped and JSON-escaped `\"key\": \"val\"`), key-value, environment,
+//!   and HTTP header assignments.
 //! - ANSI-CSI boundary aware (7-bit `ESC [` and 8-bit UTF-8 C1 `U+009B`) and `utf8_chunks`-safe.
 
 use oms_redaction_kernel::LiteralRule;
 
 use crate::{
     error::ObserverError,
-    mask::{MAX_CHUNKED_SECRET_SPAN_BYTES, MAX_REDACTION_PATTERN_BYTES, REDACTED_MARKER},
+    mask::{
+        MAX_CHUNKED_SECRET_SPAN_BYTES, MAX_REDACTION_PATTERN_BYTES, REDACTED_MARKER,
+        tables::{
+            KNOWN_SECRET_PREFIXES, SENSITIVE_ASSIGNMENT_KEYS, is_assignment_value_byte,
+            is_quoted_key_byte, is_scheme_continuation_byte, is_sensitive_prefix_boundary,
+            is_token_byte, match_sensitive_key_suffix,
+        },
+    },
 };
 
 /// Minimum credential value length for `Bearer` / `Basic` / `Token` auth schemes.
@@ -35,104 +43,6 @@ const MAX_URL_SCHEME_BYTES: usize = 32;
 
 /// Maximum ANSI CSI parameter/intermediate bytes inspected backwards for boundary detection.
 const MAX_ANSI_CSI_LOOKBACK_BYTES: usize = 64;
-
-/// Longest-first well-known provider and cloud credential token prefixes with minimum total length.
-const KNOWN_SECRET_PREFIXES: &[(&str, usize)] = &[
-    ("github_pat_", 24),
-    ("sk-svcacct-", 16),
-    ("sk-proj-", 16),
-    ("sk-ant-", 16),
-    ("sk-live-", 16),
-    ("sk-test-", 16),
-    ("rk_live_", 16),
-    ("pk_live_", 16),
-    ("sq0atp-", 16),
-    ("sq0csp-", 16),
-    ("whsec_", 14),
-    ("glpat-", 14),
-    ("xoxb-", 14),
-    ("xoxp-", 14),
-    ("xoxa-", 14),
-    ("xoxr-", 14),
-    ("xoxs-", 14),
-    ("pypi-", 14),
-    ("ghp_", 14),
-    ("gho_", 14),
-    ("ghu_", 14),
-    ("ghs_", 14),
-    ("ghr_", 14),
-    ("xai-", 14),
-    ("gsk_", 14),
-    ("npm_", 14),
-    ("AIza", 16),
-    ("AKIA", 20),
-    ("ASIA", 20),
-    ("sk-", 14),
-    ("hf_", 12),
-    ("SG.", 20),
-];
-
-/// Longest-first sensitive assignment, JSON field, HTTP header, and environment key names.
-const SENSITIVE_ASSIGNMENT_KEYS: &[&str] = &[
-    "aws_secret_access_key",
-    "awssecretaccesskey",
-    "proxy-authorization",
-    "aws_access_key_id",
-    "awsaccesskeyid",
-    "aws_session_token",
-    "awssessiontoken",
-    "secret_access_key",
-    "secretaccesskey",
-    "dpop_private_key",
-    "dpop-private-key",
-    "dpopprivatekey",
-    "x-honeycomb-team",
-    "x-access-token",
-    "x-secret-key",
-    "x-auth-token",
-    "authorization",
-    "refresh_token",
-    "refresh-token",
-    "refreshtoken",
-    "client_secret",
-    "client-secret",
-    "clientsecret",
-    "session_token",
-    "session-token",
-    "sessiontoken",
-    "access_token",
-    "access-token",
-    "accesstoken",
-    "bearer_token",
-    "bearer-token",
-    "bearertoken",
-    "private_key",
-    "private-key",
-    "privatekey",
-    "secret_key",
-    "secret-key",
-    "secretkey",
-    "auth_token",
-    "auth-token",
-    "authtoken",
-    "api_secret",
-    "api-secret",
-    "apisecret",
-    "signing_key",
-    "signing-key",
-    "signingkey",
-    "dd-api-key",
-    "set-cookie",
-    "x-api-key",
-    "password",
-    "api_key",
-    "api-key",
-    "apikey",
-    "passwd",
-    "cookie",
-    "secret",
-    "token",
-];
 
 pub(super) struct BuiltinRuleScan {
     pub(super) rules: Vec<LiteralRule>,
@@ -298,31 +208,6 @@ pub(super) fn extract_builtin_rules_bytes(
     collector.finish()
 }
 
-/// Match a sensitive credential field key by suffix respecting word / camelCase boundaries.
-pub(super) fn match_sensitive_key_suffix(raw_key: &str) -> Option<&'static str> {
-    let raw_bytes = raw_key.as_bytes();
-    for &key in SENSITIVE_ASSIGNMENT_KEYS {
-        if raw_key.len() < key.len() {
-            continue;
-        }
-        let prefix_len = raw_key.len().saturating_sub(key.len());
-        let suffix = raw_key.get(prefix_len..)?;
-        if !suffix.eq_ignore_ascii_case(key) {
-            continue;
-        }
-        if prefix_len == 0 {
-            return Some(key);
-        }
-        let prev = raw_bytes.get(prefix_len.saturating_sub(1)).copied()?;
-        let first = suffix.as_bytes().first().copied()?;
-        let second = suffix.as_bytes().get(1).copied();
-        if is_sensitive_prefix_boundary(prev, first, second) {
-            return Some(key);
-        }
-    }
-    None
-}
-
 fn is_utf8_boundary(bytes: &[u8], idx: usize) -> bool {
     match bytes.get(idx) {
         None => true,
@@ -472,7 +357,7 @@ fn is_private_key_pem_label(label: &str) -> bool {
 }
 
 /// Scan any RFC 3986 `scheme://userinfo@authority` URL and scrub both `user:pass@` and
-/// single-token `token@` credentials using `rfind('@')` so `@` inside passwords cannot leak.
+/// single-token `token@` credentials using `rposition('@')` so `@` inside passwords cannot leak.
 fn scan_url_userinfo_bytes(bytes: &[u8], preserve_utf8: bool, collector: &mut RuleCollector) {
     const SEP: &[u8] = b"://";
 
@@ -549,8 +434,6 @@ fn scan_url_userinfo_bytes(bytes: &[u8], preserve_utf8: bool, collector: &mut Ru
         }
         let authority = after_scheme.get(..authority_len).unwrap_or_default();
 
-        // Use `rposition` so passwords containing `@` (e.g. `postgres://u:p@ss@host`) are fully
-        // captured up to the final host delimiter.
         if let Some(at_idx) = authority.iter().rposition(|&byte| byte == b'@') {
             let userinfo = authority.get(..at_idx).unwrap_or_default();
             let host_part = authority
@@ -759,30 +642,36 @@ fn match_jwt_token(text: &str) -> Option<usize> {
     }
 }
 
-const fn is_scheme_continuation_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.')
-}
-
-const fn is_quoted_key_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'/')
-}
-
-const fn is_sensitive_prefix_boundary(prev: u8, first: u8, second: Option<u8>) -> bool {
-    !prev.is_ascii_alphanumeric()
-        || ((prev.is_ascii_lowercase() || prev.is_ascii_digit()) && first.is_ascii_uppercase())
-        || (prev.is_ascii_uppercase()
-            && first.is_ascii_uppercase()
-            && matches!(second, Some(byte) if byte.is_ascii_lowercase()))
+enum ValueQuote {
+    Plain(u8),
+    JsonEscapedDouble,
 }
 
 fn match_sensitive_assignment(remaining: &str, prev_byte: Option<u8>) -> Option<(usize, usize)> {
-    let key_quote = remaining
-        .as_bytes()
-        .first()
-        .copied()
-        .filter(|byte| matches!(byte, b'"' | b'\''));
     let (matched_key, mut consumed) =
-        if let Some(quote) = key_quote {
+        if remaining.starts_with(r#"\""#) {
+            let key_slice = remaining.get(2..)?;
+            let key_len = key_slice
+                .bytes()
+                .take(MAX_QUOTED_KEY_BYTES.saturating_add(1))
+                .take_while(|&byte| is_quoted_key_byte(byte))
+                .count();
+            if key_len == 0 || key_len > MAX_QUOTED_KEY_BYTES {
+                return None;
+            }
+            let close_pos = 2usize.saturating_add(key_len);
+            if remaining.get(close_pos..close_pos.saturating_add(2)) != Some(r#"\""#) {
+                return None;
+            }
+            let raw_key = key_slice.get(..key_len)?;
+            let matched = match_sensitive_key_suffix(raw_key)?;
+            (matched, close_pos.saturating_add(2))
+        } else if let Some(quote) = remaining
+            .as_bytes()
+            .first()
+            .copied()
+            .filter(|byte| matches!(byte, b'"' | b'\''))
+        {
             let key_slice = remaining.get(1..)?;
             let key_len = key_slice
                 .bytes()
@@ -849,19 +738,29 @@ fn match_sensitive_assignment(remaining: &str, prev_byte: Option<u8>) -> Option<
         .count();
     consumed = consumed.saturating_add(ws_after_sep);
 
-    let val_quote = remaining
+    let val_quote = if remaining
+        .get(consumed..)
+        .is_some_and(|rest| rest.starts_with(r#"\""#))
+    {
+        consumed = consumed.saturating_add(2);
+        Some(ValueQuote::JsonEscapedDouble)
+    } else if let Some(quote) = remaining
         .as_bytes()
         .get(consumed)
         .copied()
-        .filter(|byte| matches!(byte, b'"' | b'\''));
-    if val_quote.is_some() {
+        .filter(|byte| matches!(byte, b'"' | b'\''))
+    {
         consumed = consumed.saturating_add(1);
-    }
+        Some(ValueQuote::Plain(quote))
+    } else {
+        None
+    };
 
     let val_tail = remaining.get(consumed..)?;
     let is_auth_header = matches!(matched_key, "authorization" | "proxy-authorization");
     let val_len = match val_quote {
-        Some(quote) => take_quoted_value_len(val_tail, quote),
+        Some(ValueQuote::JsonEscapedDouble) => take_escaped_quoted_value_len(val_tail),
+        Some(ValueQuote::Plain(quote)) => take_quoted_value_len(val_tail, quote),
         None if is_auth_header => take_auth_header_value_len(val_tail),
         None => take_unquoted_assignment_len(val_tail),
     };
@@ -870,6 +769,34 @@ fn match_sensitive_assignment(remaining: &str, prev_byte: Option<u8>) -> Option<
         return None;
     }
     Some((consumed, val_len))
+}
+
+fn take_escaped_quoted_value_len(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        let Some(&byte) = bytes.get(idx) else {
+            break;
+        };
+        if matches!(byte, b'\n' | b'\r' | b'"') {
+            return text.get(..idx).map_or(0, |slice| slice.trim_end().len());
+        }
+        if byte == b'\\' {
+            match bytes.get(idx.saturating_add(1)).copied() {
+                Some(b'"') => return idx,
+                Some(b'\\') => {
+                    idx = idx.saturating_add(2);
+                    continue;
+                }
+                _ => {
+                    idx = advance_escaped_char(text, idx);
+                    continue;
+                }
+            }
+        }
+        idx = idx.saturating_add(1);
+    }
+    text.trim_end_matches(['\r', '\n']).len()
 }
 
 fn take_quoted_value_len(text: &str, quote: u8) -> usize {
@@ -968,13 +895,4 @@ fn take_auth_header_value_len(text: &str) -> usize {
         idx = idx.saturating_add(1);
     }
     text.get(..idx).map_or(0, |slice| slice.trim_end().len())
-}
-
-/// RFC 6750 `b64token` characters plus `_` and `=` for provider tokens and auth schemes.
-const fn is_token_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'+' | b'/' | b'=' | b'~')
-}
-
-const fn is_assignment_value_byte(byte: u8) -> bool {
-    is_token_byte(byte) || matches!(byte, b':' | b'@' | b'%' | b'$')
 }

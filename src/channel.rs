@@ -267,6 +267,17 @@ struct SharedState {
     drained_notify: Notify,
 }
 
+struct WorkerInit {
+    config: ObserverConfig,
+    security_guard: WsSsrfGuard,
+    tls_config: Option<Arc<ClientConfig>>,
+    scrubber: SecretScrubber,
+    overflow_policy: OverflowPolicy,
+    session_id: String,
+    welcome_timeout: Duration,
+    max_known_item_ids: usize,
+}
+
 struct ObserverInner {
     shared: Arc<SharedState>,
     shutdown_tx: watch::Sender<bool>,
@@ -353,16 +364,16 @@ impl ObservationalObserver {
             .tls_config()
             .build_rustls_config()
             .ok();
-        Self::spawn_worker(
+        Self::spawn_worker(WorkerInit {
             config,
             security_guard,
             tls_config,
-            SecretScrubber::new(),
+            scrubber: SecretScrubber::new(),
             overflow_policy,
-            session_id.into(),
+            session_id: session_id.into(),
             welcome_timeout,
             max_known_item_ids,
-        )
+        })
     }
 
     /// Validate `config.ws_url` and TLS roots fail-fast under `policy`, then start the observer.
@@ -421,47 +432,34 @@ impl ObservationalObserver {
                 .build_rustls_config()
                 .ok()
         };
-        Ok(Self::spawn_worker(
+        Ok(Self::spawn_worker(WorkerInit {
             config,
             security_guard,
             tls_config,
             scrubber,
             overflow_policy,
-            session_id.into(),
+            session_id: session_id.into(),
             welcome_timeout,
             max_known_item_ids,
-        ))
+        }))
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal constructor consolidating validated worker state"
-    )]
-    fn spawn_worker(
-        config: ObserverConfig,
-        security_guard: WsSsrfGuard,
-        tls_config: Option<Arc<ClientConfig>>,
-        scrubber: SecretScrubber,
-        overflow_policy: OverflowPolicy,
-        session_id: String,
-        welcome_timeout: Duration,
-        max_known_item_ids: usize,
-    ) -> Self {
-        let masker = UsernameMasker::new(config.username_to_mask.clone());
+    fn spawn_worker(init: WorkerInit) -> Self {
+        let masker = UsernameMasker::new(init.config.username_to_mask.clone());
         let shared = Arc::new(SharedState {
-            config,
-            overflow_policy,
-            session_id,
-            welcome_timeout: welcome_timeout.max(Duration::from_millis(1)),
+            config: init.config,
+            overflow_policy: init.overflow_policy,
+            session_id: init.session_id,
+            welcome_timeout: init.welcome_timeout.max(Duration::from_millis(1)),
             masker,
-            scrubber,
-            security_guard,
-            tls_config,
+            scrubber: init.scrubber,
+            security_guard: init.security_guard,
+            tls_config: init.tls_config,
             metrics: ObserverMetrics::default(),
             outbox: Mutex::new(OutboxState {
                 next_seq: 1,
                 outbox: VecDeque::new(),
-                known_item_ids: BoundedKnownIds::new(max_known_item_ids),
+                known_item_ids: BoundedKnownIds::new(init.max_known_item_ids),
                 closed: false,
             }),
             wake_tx: Notify::new(),
@@ -572,8 +570,10 @@ impl ObservationalObserver {
             item.id = content_addressed_item_id(scrubbed.kind, &scrubbed.payload);
         }
         item.payload = scrubbed.payload;
+        item.text_path = scrubbed.text_path;
         item.text_override = scrubbed.text_override;
         item.provider_item_id = scrubbed.provider_item_id;
+        item.created_at = scrubbed.created_at;
 
         let item_id = item.id;
         let max_frames = self.inner.shared.config.max_outbox_frames;

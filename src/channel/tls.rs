@@ -104,6 +104,7 @@ impl WsTlsConfig {
                     pem.len()
                 )));
             }
+            let mut pem_certs_parsed: usize = 0;
             for parsed in CertificateDer::pem_slice_iter(pem.as_bytes()) {
                 let cert = parsed.map_err(|err| {
                     ObserverError::TlsConfig(format!("invalid PEM root CA certificate: {err}"))
@@ -117,16 +118,41 @@ impl WsTlsConfig {
                 root_store.add(cert).map_err(|err| {
                     ObserverError::TlsConfig(format!("rejected PEM root CA certificate: {err}"))
                 })?;
+                pem_certs_parsed = pem_certs_parsed.saturating_add(1);
+            }
+            if pem_certs_parsed == 0 {
+                return Err(ObserverError::TlsConfig(
+                    "extra_root_ca_pem contained zero valid PEM certificates".to_owned(),
+                ));
             }
         }
 
+        // Enforce cumulative DER byte and count ceilings upfront before parsing any DER cert.
+        let mut total_der_bytes: usize = 0;
+        let mut planned_extra = added_extra;
         for der in &self.extra_root_ca_der {
-            added_extra = added_extra.saturating_add(1);
-            if added_extra > MAX_TLS_ROOT_CERTS {
+            if der.is_empty() {
+                return Err(ObserverError::TlsConfig(
+                    "extra_root_ca_der contains an empty DER certificate".to_owned(),
+                ));
+            }
+            total_der_bytes = total_der_bytes.checked_add(der.len()).ok_or_else(|| {
+                ObserverError::CapacityExceeded("extra_root_ca_der total size overflow".to_owned())
+            })?;
+            if total_der_bytes > MAX_TLS_PEM_BYTES {
+                return Err(ObserverError::CapacityExceeded(format!(
+                    "extra root CA DER bundle of {total_der_bytes} bytes exceeds {MAX_TLS_PEM_BYTES}-byte limit"
+                )));
+            }
+            planned_extra = planned_extra.saturating_add(1);
+            if planned_extra > MAX_TLS_ROOT_CERTS {
                 return Err(ObserverError::CapacityExceeded(format!(
                     "extra root CA certificate count exceeds {MAX_TLS_ROOT_CERTS}"
                 )));
             }
+        }
+
+        for der in &self.extra_root_ca_der {
             root_store
                 .add(CertificateDer::from(der.clone()))
                 .map_err(|err| {
