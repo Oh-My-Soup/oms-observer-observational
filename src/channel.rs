@@ -1,9 +1,11 @@
-//! Bounded non-blocking outbox, explicit loss accounting, and resilient `tokio-tungstenite`
-//! WebSocket client with `welcome.knownItemIds` deduplication, cumulative `ack` draining,
-//! and jittered exponential backoff reconnect + unacked frame replay
+//! Bounded non-blocking outbox, explicit loss accounting, SSRF/TLS security enforcement, and
+//! resilient `tokio-tungstenite` WebSocket client with `welcome.knownItemIds` deduplication,
+//! cumulative `ack` draining, and jittered exponential backoff reconnect + unacked frame replay
 //! (parity with `plugin/channel.ts` of the TypeScript plugin `observational`).
 
 mod connection;
+pub mod ssrf;
+pub mod tls;
 
 use std::{
     collections::{HashSet, VecDeque},
@@ -17,13 +19,27 @@ use std::{
 use async_trait::async_trait;
 use oms_contracts::TrajectoryEvent;
 use oms_sdk::{SdkError, TrajectoryObserver};
+use rustls::ClientConfig;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
-pub use self::connection::compute_jittered_backoff_ms;
 use self::connection::run_ws_worker;
-use crate::{items::ItemSpec, mask::UsernameMasker};
+pub use self::{
+    connection::compute_jittered_backoff_ms,
+    ssrf::{
+        DEFAULT_DNS_TIMEOUT, HARD_MAX_DNS_TIMEOUT, MAX_RESOLVED_ADDRS, StaticDnsResolver,
+        TokioDnsResolver, ValidatedWsEndpoint, WsDnsResolver, WsSecurityPolicy, WsSsrfGuard,
+        validate_hostname, validate_ip, validate_parsed_ws_url, validate_upgrade_response_status,
+        validate_ws_url_syntax,
+    },
+    tls::{MAX_TLS_PEM_BYTES, MAX_TLS_ROOT_CERTS, WsTlsConfig},
+};
+use crate::{
+    error::ObserverError,
+    items::{ItemSpec, content_addressed_item_id},
+    mask::{SecretScrubber, UsernameMasker},
+};
 
 /// Wire protocol version matching `observational/src/shared/protocol.ts`.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -74,9 +90,12 @@ pub struct ObserverMetrics {
     /// Still waiting for an acknowledgement when the observer closed. The server may have
     /// received some of them.
     pub dropped_shutdown: AtomicU64,
-    /// Could not be encoded as JSON.
+    /// Could not be scrubbed or encoded as JSON.
     pub dropped_unencodable: AtomicU64,
     pub reconnects: AtomicU64,
+    /// Outbound connection attempts blocked by SSRF, TLS verification, plaintext `ws://`, or
+    /// `RedirectPolicy::DenyAll`.
+    pub blocked_security: AtomicU64,
 }
 
 /// Plain-value snapshot of [`ObserverMetrics`] for inspection and assertions.
@@ -92,6 +111,8 @@ pub struct ObserverMetricsSnapshot {
     pub dropped_shutdown: u64,
     pub dropped_unencodable: u64,
     pub reconnects: u64,
+    #[serde(default)]
+    pub blocked_security: u64,
 }
 
 impl ObserverMetricsSnapshot {
@@ -123,6 +144,7 @@ impl ObserverMetrics {
             dropped_shutdown: self.dropped_shutdown.load(Ordering::Relaxed),
             dropped_unencodable: self.dropped_unencodable.load(Ordering::Relaxed),
             reconnects: self.reconnects.load(Ordering::Relaxed),
+            blocked_security: self.blocked_security.load(Ordering::Relaxed),
         }
     }
 }
@@ -236,10 +258,24 @@ struct SharedState {
     session_id: String,
     welcome_timeout: Duration,
     masker: UsernameMasker,
+    scrubber: SecretScrubber,
+    security_guard: WsSsrfGuard,
+    tls_config: Option<Arc<ClientConfig>>,
     metrics: ObserverMetrics,
     outbox: Mutex<OutboxState>,
     wake_tx: Notify,
     drained_notify: Notify,
+}
+
+struct WorkerInit {
+    config: ObserverConfig,
+    security_guard: WsSsrfGuard,
+    tls_config: Option<Arc<ClientConfig>>,
+    scrubber: SecretScrubber,
+    overflow_policy: OverflowPolicy,
+    session_id: String,
+    welcome_timeout: Duration,
+    max_known_item_ids: usize,
 }
 
 struct ObserverInner {
@@ -263,16 +299,18 @@ impl Drop for ObserverInner {
 }
 
 /// Non-blocking Observational trajectory observer with bounded ring-buffer outbox,
-/// deterministic OS-username masking, RFC 9562 `UUIDv8` deduplication, and background
-/// WebSocket reconnect/replay worker.
+/// deterministic OS-username masking, mandatory pre-egress `oms-redaction-kernel` secret
+/// scrubbing, verified `wss://` TLS + SSRF/DNS-pinning guard, RFC 9562 `UUIDv8` deduplication,
+/// and background WebSocket reconnect/replay worker.
 #[derive(Clone)]
 pub struct ObservationalObserver {
     inner: Arc<ObserverInner>,
 }
 
 impl std::fmt::Debug for ObservationalObserver {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ObservationalObserver")
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ObservationalObserver")
             .field("ws_url", &self.inner.shared.config.ws_url)
             .field(
                 "max_outbox_frames",
@@ -284,11 +322,13 @@ impl std::fmt::Debug for ObservationalObserver {
 }
 
 impl ObservationalObserver {
-    /// Start an [`ObservationalObserver`] with default [`OverflowPolicy::DropOldest`].
+    /// Start an [`ObservationalObserver`] with default [`OverflowPolicy::DropOldest`] and
+    /// [`WsSecurityPolicy::default`].
     ///
-    /// Spawns a background Tokio WebSocket task that connects, exchanges `hello`/`welcome`,
-    /// streams sequenced `ItemSpec` frames, processes cumulative `ack`s, and reconnects with
-    /// jittered exponential backoff.
+    /// Spawns a background Tokio WebSocket task that validates the endpoint, connects over
+    /// verified `wss://` TLS (or direct loopback `ws://`), exchanges `hello`/`welcome`, streams
+    /// secret-scrubbed and username-masked `ItemSpec` frames, processes cumulative `ack`s, and
+    /// reconnects with jittered exponential backoff.
     pub fn start(config: ObserverConfig) -> Self {
         Self::start_with_options(config, OverflowPolicy::DropOldest, "oms-observer-session")
     }
@@ -318,18 +358,108 @@ impl ObservationalObserver {
         welcome_timeout: Duration,
         max_known_item_ids: usize,
     ) -> Self {
-        let masker = UsernameMasker::new(config.username_to_mask.clone());
-        let shared = Arc::new(SharedState {
+        let security_guard = WsSsrfGuard::default();
+        let tls_config = security_guard
+            .policy()
+            .tls_config()
+            .build_rustls_config()
+            .ok();
+        Self::spawn_worker(WorkerInit {
             config,
+            security_guard,
+            tls_config,
+            scrubber: SecretScrubber::new(),
             overflow_policy,
             session_id: session_id.into(),
-            welcome_timeout: welcome_timeout.max(Duration::from_millis(1)),
+            welcome_timeout,
+            max_known_item_ids,
+        })
+    }
+
+    /// Validate `config.ws_url` and TLS roots fail-fast under `policy`, then start the observer.
+    pub fn try_start(
+        config: ObserverConfig,
+        policy: WsSecurityPolicy,
+    ) -> Result<Self, ObserverError> {
+        Self::try_start_with_options(
+            config,
+            policy,
+            OverflowPolicy::DropOldest,
+            "oms-observer-session",
+            DEFAULT_WELCOME_TIMEOUT,
+            DEFAULT_MAX_KNOWN_ITEM_IDS,
+        )
+    }
+
+    /// Validate `config.ws_url` and TLS roots fail-fast under `policy` with explicit limits.
+    pub fn try_start_with_options(
+        config: ObserverConfig,
+        policy: WsSecurityPolicy,
+        overflow_policy: OverflowPolicy,
+        session_id: impl Into<String>,
+        welcome_timeout: Duration,
+        max_known_item_ids: usize,
+    ) -> Result<Self, ObserverError> {
+        Self::try_start_with_guard(
+            config,
+            WsSsrfGuard::new(policy),
+            SecretScrubber::new(),
+            overflow_policy,
+            session_id,
+            welcome_timeout,
+            max_known_item_ids,
+        )
+    }
+
+    /// Validate `config.ws_url` and TLS roots fail-fast with an explicit [`WsSsrfGuard`] and
+    /// [`SecretScrubber`], then spawn the background WebSocket worker.
+    pub fn try_start_with_guard(
+        config: ObserverConfig,
+        security_guard: WsSsrfGuard,
+        scrubber: SecretScrubber,
+        overflow_policy: OverflowPolicy,
+        session_id: impl Into<String>,
+        welcome_timeout: Duration,
+        max_known_item_ids: usize,
+    ) -> Result<Self, ObserverError> {
+        let parsed = security_guard.validate_url_syntax(&config.ws_url)?;
+        let tls_config = if parsed.scheme() == "wss" {
+            Some(security_guard.policy().tls_config().build_rustls_config()?)
+        } else {
+            security_guard
+                .policy()
+                .tls_config()
+                .build_rustls_config()
+                .ok()
+        };
+        Ok(Self::spawn_worker(WorkerInit {
+            config,
+            security_guard,
+            tls_config,
+            scrubber,
+            overflow_policy,
+            session_id: session_id.into(),
+            welcome_timeout,
+            max_known_item_ids,
+        }))
+    }
+
+    fn spawn_worker(init: WorkerInit) -> Self {
+        let masker = UsernameMasker::new(init.config.username_to_mask.clone());
+        let shared = Arc::new(SharedState {
+            config: init.config,
+            overflow_policy: init.overflow_policy,
+            session_id: init.session_id,
+            welcome_timeout: init.welcome_timeout.max(Duration::from_millis(1)),
             masker,
+            scrubber: init.scrubber,
+            security_guard: init.security_guard,
+            tls_config: init.tls_config,
             metrics: ObserverMetrics::default(),
             outbox: Mutex::new(OutboxState {
                 next_seq: 1,
                 outbox: VecDeque::new(),
-                known_item_ids: BoundedKnownIds::new(max_known_item_ids),
+                known_item_ids: BoundedKnownIds::new(init.max_known_item_ids),
                 closed: false,
             }),
             wake_tx: Notify::new(),
@@ -375,6 +505,16 @@ impl ObservationalObserver {
         &self.inner.shared.masker
     }
 
+    /// Borrow the active [`SecretScrubber`].
+    pub fn scrubber(&self) -> &SecretScrubber {
+        &self.inner.shared.scrubber
+    }
+
+    /// Borrow the active [`WsSecurityPolicy`].
+    pub fn security_policy(&self) -> &WsSecurityPolicy {
+        self.inner.shared.security_guard.policy()
+    }
+
     /// Current number of unacknowledged frames held in the bounded outbox.
     pub fn outbox_len(&self) -> usize {
         self.inner
@@ -397,20 +537,44 @@ impl ObservationalObserver {
 
     /// Synchronously observe a [`TrajectoryEvent`] without EVER blocking the agent loop.
     ///
-    /// Masks the event, computes its deterministic RFC 9562 `UUIDv8` [`ItemSpec`], skips it if
-    /// already known from `welcome.knownItemIds`, enforces the bounded outbox policy with
-    /// explicit `dropped_overflow` loss accounting, and wakes the background WS worker.
+    /// Scrubs secrets via `oms-redaction-kernel`, masks the OS username, computes the
+    /// deterministic RFC 9562 `UUIDv8` [`ItemSpec`], skips it if already known from
+    /// `welcome.knownItemIds`, enforces the bounded outbox policy with explicit
+    /// `dropped_overflow` loss accounting, and wakes the background WS worker.
     #[expect(
         clippy::needless_pass_by_value,
         reason = "public signature that takes ownership of the event"
     )]
     pub fn observe_non_blocking(&self, event: TrajectoryEvent) -> ObserveOutcome {
-        let item = ItemSpec::from_trajectory_event(&event, &self.inner.shared.masker);
+        let item = ItemSpec::from_trajectory_event_with_scrubber(
+            &event,
+            &self.inner.shared.masker,
+            &self.inner.shared.scrubber,
+        );
         self.enqueue_item(item)
     }
 
-    /// Enqueue a pre-normalized (and already masked) [`ItemSpec`] without blocking.
-    pub fn enqueue_item(&self, item: ItemSpec) -> ObserveOutcome {
+    /// Enqueue a pre-normalized [`ItemSpec`] without blocking, guaranteeing mandatory
+    /// `oms-redaction-kernel` secret scrubbing before queueing or egress.
+    pub fn enqueue_item(&self, mut item: ItemSpec) -> ObserveOutcome {
+        let Ok(scrubbed) = self.inner.shared.scrubber.scrub_item(&item) else {
+            // Fail closed: drop unscrubbable frame and never transmit raw secrets.
+            self.inner
+                .shared
+                .metrics
+                .dropped_unencodable
+                .fetch_add(1, Ordering::Relaxed);
+            return ObserveOutcome::DroppedOverflow { item_id: item.id };
+        };
+        if scrubbed.payload != item.payload {
+            item.id = content_addressed_item_id(scrubbed.kind, &scrubbed.payload);
+        }
+        item.payload = scrubbed.payload;
+        item.text_path = scrubbed.text_path;
+        item.text_override = scrubbed.text_override;
+        item.provider_item_id = scrubbed.provider_item_id;
+        item.created_at = scrubbed.created_at;
+
         let item_id = item.id;
         let max_frames = self.inner.shared.config.max_outbox_frames;
 
@@ -600,6 +764,12 @@ mod tests {
 
     fn offline_observer() -> ObservationalObserver {
         let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let security_guard = WsSsrfGuard::default();
+        let tls_config = security_guard
+            .policy()
+            .tls_config()
+            .build_rustls_config()
+            .ok();
         let shared = Arc::new(SharedState {
             config: ObserverConfig {
                 ws_url: "ws://127.0.0.1:0".to_owned(),
@@ -612,6 +782,9 @@ mod tests {
             session_id: "session-wait-drained".to_owned(),
             welcome_timeout: DEFAULT_WELCOME_TIMEOUT,
             masker: UsernameMasker::new("alice"),
+            scrubber: SecretScrubber::new(),
+            security_guard,
+            tls_config,
             metrics: ObserverMetrics::default(),
             outbox: Mutex::new(OutboxState {
                 next_seq: 1,

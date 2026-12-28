@@ -1,4 +1,7 @@
-//! The background task that connects to the server, sends the queued frames and handles the answers.
+//! The background task that validates endpoints via [`WsSsrfGuard`], establishes DNS-pinned
+//! `wss://` (verified `rustls` + `webpki-roots`) or permitted loopback `ws://` connections with
+//! `RedirectPolicy::DenyAll`, scrubs frames pre-egress via `oms-redaction-kernel`, sends queued
+//! frames, and handles server answers.
 
 use std::{
     collections::VecDeque,
@@ -10,12 +13,22 @@ use std::{
 };
 
 use futures_util::{SinkExt, StreamExt, stream::SplitSink};
+use rustls::ClientConfig;
 use sha2::{Digest, Sha256};
 use tokio::{net::TcpStream, sync::watch};
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
+use tokio_tungstenite::{
+    Connector, MaybeTlsStream, WebSocketStream,
+    tungstenite::{
+        Error as WsError, Message, client::IntoClientRequest as _, handshake::client::Response,
+    },
+};
 use uuid::Uuid;
 
-use super::{ClientFrame, OutboxState, PROTOCOL_VERSION, QueuedFrame, ServerFrame, SharedState};
+use super::{
+    ClientFrame, OutboxState, PROTOCOL_VERSION, QueuedFrame, ServerFrame, SharedState,
+    ssrf::{ValidatedWsEndpoint, WsSecurityPolicy, validate_upgrade_response_status},
+};
+use crate::error::ObserverError;
 
 /// Bounded time spent attempting to flush a polite WebSocket `Close` frame during shutdown.
 const CLOSE_FRAME_TIMEOUT: Duration = Duration::from_millis(100);
@@ -110,7 +123,8 @@ async fn wait_to_reconnect(
     }
 }
 
-type WsSink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
+type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+type WsSink = SplitSink<WsStream, Message>;
 
 #[expect(
     clippy::let_underscore_must_use,
@@ -120,10 +134,157 @@ async fn send_close_frame(ws_sink: &mut WsSink) {
     let _ = tokio::time::timeout(CLOSE_FRAME_TIMEOUT, ws_sink.send(Message::Close(None))).await;
 }
 
+/// Outcome of a single validated, DNS-pinned WebSocket dial + handshake attempt.
+enum ConnectFailure {
+    /// Endpoint, TLS certificate, or HTTP `3xx` redirect violated security policy.
+    SecurityBlocked,
+    /// Transient transport, TCP, or handshake failure eligible for reconnect backoff.
+    Transient,
+}
+
+/// Dial an SSRF-validated, DNS-pinned endpoint over verified `rustls` TLS (`wss://`) or permitted
+/// plaintext TCP (`ws://`), enforcing `RedirectPolicy::DenyAll` on the HTTP upgrade response.
+pub(crate) async fn connect_validated_ws(
+    endpoint: &ValidatedWsEndpoint,
+    policy: &WsSecurityPolicy,
+    tls_config: Option<&Arc<ClientConfig>>,
+) -> Result<(WsStream, Response), ObserverError> {
+    let mut tcp_stream: Option<TcpStream> = None;
+    let mut last_io_error = None;
+
+    for &addr in &endpoint.pinned_addrs {
+        match TcpStream::connect(addr).await {
+            Ok(stream) => {
+                tcp_stream = Some(stream);
+                break;
+            }
+            Err(err) => {
+                last_io_error = Some(err);
+            }
+        }
+    }
+
+    let Some(tcp_stream) = tcp_stream else {
+        let reason = last_io_error.map_or_else(
+            || "no validated socket addresses available".to_owned(),
+            |err| err.to_string(),
+        );
+        return Err(ObserverError::InvalidConfig(format!(
+            "failed to connect to pinned WebSocket address: {reason}"
+        )));
+    };
+
+    let request =
+        endpoint.url.as_str().into_client_request().map_err(|err| {
+            ObserverError::InvalidConfig(format!("invalid WebSocket request: {err}"))
+        })?;
+
+    let connector = if endpoint.use_tls {
+        let cfg = tls_config.ok_or_else(|| {
+            ObserverError::TlsConfig("missing rustls client configuration for wss://".to_owned())
+        })?;
+        Connector::Rustls(Arc::clone(cfg))
+    } else {
+        Connector::Plain
+    };
+
+    match tokio_tungstenite::client_async_tls_with_config(
+        request,
+        tcp_stream,
+        None,
+        Some(connector),
+    )
+    .await
+    {
+        Ok((ws_stream, response)) => {
+            validate_upgrade_response_status(response.status().as_u16(), policy.redirect_policy())?;
+            Ok((ws_stream, response))
+        }
+        Err(WsError::Http(response)) => {
+            let status = response.status().as_u16();
+            if (300..=399).contains(&status) {
+                return Err(ObserverError::RedirectDenied { status });
+            }
+            Err(ObserverError::InvalidConfig(format!(
+                "WebSocket upgrade rejected with HTTP {status}"
+            )))
+        }
+        Err(WsError::Tls(tls_err)) => Err(ObserverError::TlsConfig(format!(
+            "TLS handshake failed: {tls_err}"
+        ))),
+        Err(WsError::Io(io_err)) => {
+            if let Some(tls_err) = io_err
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+            {
+                return Err(ObserverError::TlsConfig(format!(
+                    "TLS verification or handshake failed: {tls_err}"
+                )));
+            }
+            Err(ObserverError::InvalidConfig(format!(
+                "WebSocket I/O handshake failed: {io_err}"
+            )))
+        }
+        Err(err) => Err(ObserverError::InvalidConfig(format!(
+            "WebSocket handshake failed: {err}"
+        ))),
+    }
+}
+
+async fn attempt_pinned_connect(
+    shared: &SharedState,
+    parsed_url: &url::Url,
+) -> Result<(WsStream, Response), ConnectFailure> {
+    let endpoint = match shared.security_guard.validate_and_resolve(parsed_url).await {
+        Ok(endpoint) => endpoint,
+        Err(ObserverError::SsrfBlocked { .. } | ObserverError::RedirectDenied { .. }) => {
+            return Err(ConnectFailure::SecurityBlocked);
+        }
+        Err(_) => return Err(ConnectFailure::Transient),
+    };
+
+    match connect_validated_ws(
+        &endpoint,
+        shared.security_guard.policy(),
+        shared.tls_config.as_ref(),
+    )
+    .await
+    {
+        Ok(connected) => Ok(connected),
+        Err(
+            ObserverError::RedirectDenied { .. }
+            | ObserverError::SsrfBlocked { .. }
+            | ObserverError::TlsConfig(_),
+        ) => Err(ConnectFailure::SecurityBlocked),
+        Err(_) => Err(ConnectFailure::Transient),
+    }
+}
+
 pub(super) async fn run_ws_worker(
     shared: Arc<SharedState>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    // Fail closed immediately without dialing any socket if static URL syntax, scheme,
+    // credentials, SSRF host/IP, or redirect policy validation fails.
+    let Ok(parsed_url) = shared
+        .security_guard
+        .validate_url_syntax(&shared.config.ws_url)
+    else {
+        shared
+            .metrics
+            .blocked_security
+            .fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+
+    if parsed_url.scheme() == "wss" && shared.tls_config.is_none() {
+        shared
+            .metrics
+            .blocked_security
+            .fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+
     let mut backoff_attempt: u32 = 0;
     let mut has_attempted_once = false;
 
@@ -141,7 +302,7 @@ pub(super) async fn run_ws_worker(
             () = wait_for_shutdown(&mut shutdown_rx) => None,
             res = tokio::time::timeout(
                 shared.welcome_timeout,
-                tokio_tungstenite::connect_async(&shared.config.ws_url),
+                attempt_pinned_connect(&shared, &parsed_url),
             ) => Some(res),
         };
         let Some(connect_res) = connect_res else {
@@ -149,18 +310,42 @@ pub(super) async fn run_ws_worker(
         };
 
         // A server that accepts the connection but never answers it counts as unreachable.
-        let Ok(Ok((ws_stream, _response))) = connect_res else {
-            let delay_ms = compute_jittered_backoff_ms(
-                shared.config.initial_backoff_ms,
-                shared.config.max_backoff_ms,
-                backoff_attempt,
-                current_nanos(),
-            );
-            backoff_attempt = backoff_attempt.saturating_add(1);
-            if wait_to_reconnect(&shared, Duration::from_millis(delay_ms), &mut shutdown_rx).await {
-                break;
+        let ws_stream = match connect_res {
+            Ok(Ok((ws_stream, _response))) => ws_stream,
+            Ok(Err(ConnectFailure::SecurityBlocked)) => {
+                shared
+                    .metrics
+                    .blocked_security
+                    .fetch_add(1, Ordering::Relaxed);
+                let delay_ms = compute_jittered_backoff_ms(
+                    shared.config.initial_backoff_ms,
+                    shared.config.max_backoff_ms,
+                    backoff_attempt,
+                    current_nanos(),
+                );
+                backoff_attempt = backoff_attempt.saturating_add(1);
+                if wait_to_reconnect(&shared, Duration::from_millis(delay_ms), &mut shutdown_rx)
+                    .await
+                {
+                    break;
+                }
+                continue;
             }
-            continue;
+            Ok(Err(ConnectFailure::Transient)) | Err(_) => {
+                let delay_ms = compute_jittered_backoff_ms(
+                    shared.config.initial_backoff_ms,
+                    shared.config.max_backoff_ms,
+                    backoff_attempt,
+                    current_nanos(),
+                );
+                backoff_attempt = backoff_attempt.saturating_add(1);
+                if wait_to_reconnect(&shared, Duration::from_millis(delay_ms), &mut shutdown_rx)
+                    .await
+                {
+                    break;
+                }
+                continue;
+            }
         };
 
         let (mut ws_sink, mut ws_rx) = ws_stream.split();
@@ -291,9 +476,14 @@ pub(super) async fn run_ws_worker(
             };
 
             for frame in to_send {
+                // Final mandatory pre-egress `oms-redaction-kernel` guard BEFORE JSON serialization.
+                let Ok(scrubbed_item) = shared.scrubber.scrub_item(&frame.item) else {
+                    drop_frame(&shared, frame.seq, &shared.metrics.dropped_unencodable);
+                    continue;
+                };
                 let wire = ClientFrame::Item {
                     seq: frame.seq,
-                    item: frame.item,
+                    item: scrubbed_item,
                 };
                 let Ok(json_str) = serde_json::to_string(&wire) else {
                     drop_frame(&shared, frame.seq, &shared.metrics.dropped_unencodable);
@@ -404,7 +594,7 @@ fn apply_welcome(shared: &SharedState, known_item_ids: Vec<Uuid>) {
         let mut kept = VecDeque::with_capacity(before);
         for frame in outbox.drain(..) {
             if known.contains(&frame.item.id) {
-                pruned_count += 1;
+                pruned_count = pruned_count.saturating_add(1);
             } else {
                 kept.push_back(frame);
             }
@@ -436,7 +626,7 @@ fn handle_server_frame(shared: &SharedState, frame: ServerFrame) {
                 while let Some(front) = state.outbox.front() {
                     if front.seq <= seq {
                         let _ = state.outbox.pop_front();
-                        acked_now += 1;
+                        acked_now = acked_now.saturating_add(1);
                     } else {
                         break;
                     }
@@ -467,9 +657,9 @@ mod tests {
     use crate::{
         channel::{
             BoundedKnownIds, DEFAULT_MAX_KNOWN_ITEM_IDS, ObserverConfig, ObserverMetrics,
-            OutboxState, OverflowPolicy,
+            OutboxState, OverflowPolicy, ssrf::WsSsrfGuard,
         },
-        mask::UsernameMasker,
+        mask::{SecretScrubber, UsernameMasker},
     };
 
     fn make_shared(
@@ -477,6 +667,12 @@ mod tests {
         welcome_timeout: Duration,
         initial_backoff_ms: u64,
     ) -> Arc<SharedState> {
+        let security_guard = WsSsrfGuard::default();
+        let tls_config = security_guard
+            .policy()
+            .tls_config()
+            .build_rustls_config()
+            .ok();
         Arc::new(SharedState {
             config: ObserverConfig {
                 ws_url,
@@ -489,6 +685,9 @@ mod tests {
             session_id: "closed-watch-unit".to_owned(),
             welcome_timeout,
             masker: UsernameMasker::new("tester"),
+            scrubber: SecretScrubber::new(),
+            security_guard,
+            tls_config,
             metrics: ObserverMetrics::default(),
             outbox: Mutex::new(OutboxState {
                 next_seq: 1,
