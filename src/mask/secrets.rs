@@ -1,11 +1,12 @@
 //! Zero-regex structural secret extractors feeding `oms-redaction-kernel` (`CS-55`).
 //!
-//! Extracts concrete secret spans from raw byte buffers and UTF-8 text into bounded
+//! Extracts concrete secret spans from raw byte buffers and UTF-8 text into bounded zeroizing
 //! [`oms_redaction_kernel::LiteralRule`] tables so EVERY replacement executes through
-//! [`oms_redaction_kernel::redact_multi_whole_exec`]:
+//! [`oms_redaction_kernel::redact_multi_whole_exec`] and wipes compiled secret patterns on drop:
 //! - Complete and truncated/unterminated `PEM` private key blocks (balanced-chunk safe up to 64 KiB).
 //! - Arbitrary RFC 3986 URL userinfo credentials (`scheme://user:pass@host` and `scheme://token@host`,
-//!   using `rfind('@')` so `@` inside passwords cannot leak).
+//!   permitting all RFC 3986 `userinfo` sub-delimiters and stopping only at authority terminators
+//!   `/`, `?`, `#` and controls, with `rposition('@')` so `@` inside passwords cannot leak).
 //! - Provider and cloud API tokens (`sk-*`, `ghp_*`, `github_pat_*`, `AKIA*`, `ASIA*`, `glpat-*`,
 //!   `hf_*`, `gsk_*`, `AIza*`, `xox*-`, `xai-*`, `npm_*`, `pypi-*`, etc.).
 //! - Compact 3-segment `JWT`s (`eyJ<header>.<payload>.<signature>`).
@@ -15,12 +16,13 @@
 //!   and HTTP header assignments.
 //! - ANSI-CSI boundary aware (7-bit `ESC [` and 8-bit UTF-8 C1 `U+009B`) and `utf8_chunks`-safe.
 
-use oms_redaction_kernel::LiteralRule;
+use zeroize::Zeroizing;
 
 use crate::{
     error::ObserverError,
     mask::{
         MAX_CHUNKED_SECRET_SPAN_BYTES, MAX_REDACTION_PATTERN_BYTES, REDACTED_MARKER,
+        ZeroizingLiteralRules,
         tables::{
             KNOWN_SECRET_PREFIXES, SENSITIVE_ASSIGNMENT_KEYS, is_assignment_value_byte,
             is_quoted_key_byte, is_scheme_continuation_byte, is_sensitive_prefix_boundary,
@@ -45,12 +47,12 @@ const MAX_URL_SCHEME_BYTES: usize = 32;
 const MAX_ANSI_CSI_LOOKBACK_BYTES: usize = 64;
 
 pub(super) struct BuiltinRuleScan {
-    pub(super) rules: Vec<LiteralRule>,
+    pub(super) rules: ZeroizingLiteralRules,
     pub(super) more_detected: bool,
 }
 
 struct RuleCollector {
-    rules: Vec<LiteralRule>,
+    rules: ZeroizingLiteralRules,
     max_rules: usize,
     more_detected: bool,
     fatal_error: Option<ObserverError>,
@@ -59,7 +61,7 @@ struct RuleCollector {
 impl RuleCollector {
     fn new(max_rules: usize) -> Self {
         Self {
-            rules: Vec::new(),
+            rules: ZeroizingLiteralRules::new(),
             max_rules,
             more_detected: false,
             fatal_error: None,
@@ -133,20 +135,14 @@ impl RuleCollector {
     }
 
     fn push_single_rule(&mut self, pattern: &[u8], replacement: &[u8]) {
-        if pattern.is_empty()
-            || self
-                .rules
-                .iter()
-                .any(|existing| existing.pattern.as_slice() == pattern)
-        {
+        if pattern.is_empty() || self.rules.contains_pattern(pattern) {
             return;
         }
         if self.rules.len() >= self.max_rules {
             self.more_detected = true;
             return;
         }
-        self.rules
-            .push(LiteralRule::new(pattern.to_vec(), replacement.to_vec()));
+        self.rules.push(pattern, replacement);
     }
 
     fn finish(self) -> Result<BuiltinRuleScan, ObserverError> {
@@ -160,11 +156,12 @@ impl RuleCollector {
     }
 }
 
-/// Build balanced bounded [`LiteralRule`]s replacing an entire secret string with [`REDACTED_MARKER`].
+/// Build balanced bounded zeroizing rules replacing an entire secret string with
+/// [`REDACTED_MARKER`].
 pub(super) fn compile_whole_secret_rules(
     secret: &str,
     max_rules: usize,
-) -> Result<Vec<LiteralRule>, ObserverError> {
+) -> Result<ZeroizingLiteralRules, ObserverError> {
     let mut collector = RuleCollector::new(max_rules);
     collector.push_span_str(secret);
     let scan = collector.finish()?;
@@ -278,6 +275,13 @@ fn ends_with_ansi_csi(prefix: &[u8]) -> bool {
 
 fn starts_with_c1_csi(bytes: &[u8]) -> bool {
     bytes.first() == Some(&0xc2) && bytes.get(1) == Some(&0x9b)
+}
+
+fn starts_with_c1_control(bytes: &[u8]) -> bool {
+    bytes.first() == Some(&0xc2)
+        && bytes
+            .get(1)
+            .is_some_and(|&byte| (0x80..=0x9f).contains(&byte))
 }
 
 fn scan_pem_private_keys_bytes(bytes: &[u8], preserve_utf8: bool, collector: &mut RuleCollector) {
@@ -408,26 +412,10 @@ fn scan_url_userinfo_bytes(bytes: &[u8], preserve_utf8: bool, collector: &mut Ru
         let after_scheme = bytes.get(after_sep_idx..).unwrap_or_default();
         let mut authority_len: usize = 0;
         while let Some(&byte) = after_scheme.get(authority_len) {
-            if byte <= 0x20
-                || byte == 0x7f
-                || matches!(
-                    byte,
-                    b'/' | b'?'
-                        | b'#'
-                        | b'"'
-                        | b'\''
-                        | b'<'
-                        | b'>'
-                        | b')'
-                        | b']'
-                        | b','
-                        | b';'
-                        | 0x1b
-                )
-            {
+            if byte <= 0x20 || byte == 0x7f || matches!(byte, b'/' | b'?' | b'#') {
                 break;
             }
-            if starts_with_c1_csi(after_scheme.get(authority_len..).unwrap_or_default()) {
+            if starts_with_c1_control(after_scheme.get(authority_len..).unwrap_or_default()) {
                 break;
             }
             authority_len = authority_len.saturating_add(1);
@@ -443,12 +431,12 @@ fn scan_url_userinfo_bytes(bytes: &[u8], preserve_utf8: bool, collector: &mut Ru
                 && !host_part.is_empty()
                 && userinfo != REDACTED_MARKER.as_bytes()
             {
-                let mut full_pattern = Vec::with_capacity(
+                let mut full_pattern = Zeroizing::new(Vec::with_capacity(
                     scheme_bytes
                         .len()
                         .saturating_add(userinfo.len())
                         .saturating_add(4),
-                );
+                ));
                 full_pattern.extend_from_slice(scheme_bytes);
                 full_pattern.extend_from_slice(SEP);
                 full_pattern.extend_from_slice(userinfo);
@@ -467,9 +455,10 @@ fn scan_url_userinfo_bytes(bytes: &[u8], preserve_utf8: bool, collector: &mut Ru
 
                 collector.push_pair_bytes(&full_pattern, &replacement, preserve_utf8);
             }
+            search_from = after_sep_idx.saturating_add(at_idx).saturating_add(1);
+        } else {
+            search_from = after_sep_idx;
         }
-
-        search_from = after_sep_idx.saturating_add(authority_len);
     }
 }
 

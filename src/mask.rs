@@ -14,13 +14,13 @@
 mod secrets;
 mod tables;
 
-use std::{collections::HashSet, fmt};
+use std::{collections::HashSet, fmt, mem};
 
 use oms_redaction_kernel::{LiteralRule, RedactionKernelError, redact_multi_whole_exec};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use self::{
     secrets::{compile_whole_secret_rules, extract_builtin_rules_bytes, extract_builtin_rules_str},
@@ -206,18 +206,141 @@ impl UsernameMasker {
     }
 }
 
-#[derive(Clone)]
-struct SecretLiteralRule {
-    pattern: Zeroizing<Vec<u8>>,
-    replacement: Vec<u8>,
+/// Zeroizing container for compiled [`oms_redaction_kernel::LiteralRule`] tables.
+///
+/// Stores `Vec<LiteralRule>` directly so [`redact_multi_whole_exec`] borrows the compiled slice
+/// in place on every scrub pass without copying secret patterns into plain non-zeroizing
+/// `Vec<u8>` allocations, and wipes every pattern and replacement buffer (including spare
+/// capacity) on drop.
+pub(super) struct ZeroizingLiteralRules {
+    rules: Vec<LiteralRule>,
+    #[cfg(test)]
+    verified_zero_bytes: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+}
+
+impl ZeroizingLiteralRules {
+    pub(super) const fn new() -> Self {
+        Self {
+            rules: Vec::new(),
+            #[cfg(test)]
+            verified_zero_bytes: None,
+        }
+    }
+
+    pub(super) fn as_slice(&self) -> &[LiteralRule] {
+        &self.rules
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.rules.len()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    pub(super) fn contains_pattern(&self, pattern: &[u8]) -> bool {
+        self.rules
+            .iter()
+            .any(|existing| existing.pattern.as_slice() == pattern)
+    }
+
+    pub(super) fn push(&mut self, pattern: &[u8], replacement: &[u8]) {
+        let mut pat = Vec::with_capacity(pattern.len());
+        pat.extend_from_slice(pattern);
+        let mut rep = Vec::with_capacity(replacement.len());
+        rep.extend_from_slice(replacement);
+        self.rules.push(LiteralRule::new(pat, rep));
+    }
+
+    fn wipe_patterns_in_place(&mut self) {
+        for rule in &mut self.rules {
+            rule.pattern.as_mut_slice().zeroize();
+            rule.pattern.spare_capacity_mut().zeroize();
+        }
+    }
+}
+
+impl Default for ZeroizingLiteralRules {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clone for ZeroizingLiteralRules {
+    fn clone(&self) -> Self {
+        let mut cloned = Vec::with_capacity(self.rules.len());
+        for rule in &self.rules {
+            let mut pat = Vec::with_capacity(rule.pattern.len());
+            pat.extend_from_slice(&rule.pattern);
+            let mut rep = Vec::with_capacity(rule.replacement.len());
+            rep.extend_from_slice(&rule.replacement);
+            cloned.push(LiteralRule::new(pat, rep));
+        }
+        Self {
+            rules: cloned,
+            #[cfg(test)]
+            verified_zero_bytes: None,
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.zeroize();
+        self.rules.reserve(source.rules.len());
+        for rule in &source.rules {
+            self.push(&rule.pattern, &rule.replacement);
+        }
+    }
+}
+
+impl Zeroize for ZeroizingLiteralRules {
+    fn zeroize(&mut self) {
+        self.wipe_patterns_in_place();
+        #[cfg(test)]
+        if let Some(counter) = &self.verified_zero_bytes {
+            let mut wiped: usize = 0;
+            for rule in &self.rules {
+                if rule.pattern.iter().all(|&byte| byte == 0) {
+                    wiped = wiped.saturating_add(rule.pattern.len());
+                }
+            }
+            counter.fetch_add(wiped, std::sync::atomic::Ordering::SeqCst);
+        }
+        for rule in &mut self.rules {
+            rule.pattern.clear();
+            rule.replacement.zeroize();
+        }
+        self.rules.clear();
+    }
+}
+
+impl ZeroizeOnDrop for ZeroizingLiteralRules {}
+
+impl Drop for ZeroizingLiteralRules {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 /// Mandatory pre-egress secret scrubber backed by `oms-redaction-kernel` (`CS-55`).
 ///
-/// Explicit caller-registered secret literals are zeroized on drop and omitted from [`fmt::Debug`].
-#[derive(Clone)]
+/// Explicit caller-registered secret literals are kept in zeroizing compiled [`LiteralRule`]
+/// storage borrowed directly by `oms-redaction-kernel` on every scrub pass, wiped on drop, and
+/// omitted from [`fmt::Debug`].
 pub struct SecretScrubber {
-    explicit_rules: Vec<SecretLiteralRule>,
+    explicit_rules: ZeroizingLiteralRules,
+}
+
+impl Clone for SecretScrubber {
+    fn clone(&self) -> Self {
+        Self {
+            explicit_rules: self.explicit_rules.clone(),
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.explicit_rules.clone_from(&source.explicit_rules);
+    }
 }
 
 impl Default for SecretScrubber {
@@ -225,6 +348,14 @@ impl Default for SecretScrubber {
         Self::new()
     }
 }
+
+impl Zeroize for SecretScrubber {
+    fn zeroize(&mut self) {
+        self.explicit_rules.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for SecretScrubber {}
 
 impl fmt::Debug for SecretScrubber {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -239,7 +370,7 @@ impl SecretScrubber {
     /// Construct a [`SecretScrubber`] with all built-in secret detectors enabled.
     pub const fn new() -> Self {
         Self {
-            explicit_rules: Vec::new(),
+            explicit_rules: ZeroizingLiteralRules::new(),
         }
     }
 
@@ -268,11 +399,7 @@ impl SecretScrubber {
                 secret.len()
             )));
         }
-        if self
-            .explicit_rules
-            .iter()
-            .any(|existing| existing.pattern.as_slice() == secret)
-        {
+        if self.explicit_rules.contains_pattern(secret) {
             return Ok(());
         }
         if self.explicit_rules.len() >= MAX_REDACTION_RULES {
@@ -280,10 +407,7 @@ impl SecretScrubber {
                 "scrubber reached maximum of {MAX_REDACTION_RULES} registered secret rules"
             )));
         }
-        self.explicit_rules.push(SecretLiteralRule {
-            pattern: Zeroizing::new(secret.to_vec()),
-            replacement: REDACTED_MARKER.as_bytes().to_vec(),
-        });
+        self.explicit_rules.push(secret, REDACTED_MARKER.as_bytes());
         Ok(())
     }
 
@@ -299,18 +423,18 @@ impl SecretScrubber {
             return Ok(String::new());
         }
 
-        let explicit = self.compiled_explicit_rules();
-        let mut current = if explicit.is_empty() {
+        let explicit = self.explicit_rules.as_slice();
+        let mut current = Zeroizing::new(if explicit.is_empty() {
             input.to_owned()
         } else {
             let scrubbed_bytes =
-                redact_multi_whole_exec(&explicit, input.as_bytes()).map_err(map_kernel_error)?;
+                redact_multi_whole_exec(explicit, input.as_bytes()).map_err(map_kernel_error)?;
             String::from_utf8(scrubbed_bytes).map_err(|_| {
                 ObserverError::RedactionFailed(
                     "redaction kernel produced non-UTF-8 output for UTF-8 input".to_owned(),
                 )
             })?
-        };
+        });
 
         let mut completed = false;
         for _pass in 0..MAX_BUILTIN_REDACTION_PASSES {
@@ -319,20 +443,20 @@ impl SecretScrubber {
                 completed = true;
                 break;
             }
-            let next_bytes = redact_multi_whole_exec(&scan.rules, current.as_bytes())
+            let next_bytes = redact_multi_whole_exec(scan.rules.as_slice(), current.as_bytes())
                 .map_err(map_kernel_error)?;
             let next = String::from_utf8(next_bytes).map_err(|_| {
                 ObserverError::RedactionFailed(
                     "redaction kernel produced non-UTF-8 output during built-in pass".to_owned(),
                 )
             })?;
-            if next == current {
+            if next == *current {
                 return Err(ObserverError::RedactionFailed(
                     "built-in redaction pass made no progress while secrets were detected"
                         .to_owned(),
                 ));
             }
-            current = next;
+            current = Zeroizing::new(next);
             if !scan.more_detected {
                 completed = true;
                 break;
@@ -348,7 +472,7 @@ impl SecretScrubber {
             }
         }
 
-        Ok(current)
+        Ok(mem::take(&mut *current))
     }
 
     /// Scrub arbitrary raw byte buffers (`utf8_chunks`-safe) through `oms-redaction-kernel`.
@@ -360,12 +484,12 @@ impl SecretScrubber {
             return Ok(Vec::new());
         }
 
-        let explicit = self.compiled_explicit_rules();
-        let mut current = if explicit.is_empty() {
+        let explicit = self.explicit_rules.as_slice();
+        let mut current = Zeroizing::new(if explicit.is_empty() {
             input.to_vec()
         } else {
-            redact_multi_whole_exec(&explicit, input).map_err(map_kernel_error)?
-        };
+            redact_multi_whole_exec(explicit, input).map_err(map_kernel_error)?
+        });
 
         let mut completed = false;
         for _pass in 0..MAX_BUILTIN_REDACTION_PASSES {
@@ -374,14 +498,15 @@ impl SecretScrubber {
                 completed = true;
                 break;
             }
-            let next = redact_multi_whole_exec(&scan.rules, &current).map_err(map_kernel_error)?;
-            if next == current {
+            let next = redact_multi_whole_exec(scan.rules.as_slice(), &current)
+                .map_err(map_kernel_error)?;
+            if next == *current {
                 return Err(ObserverError::RedactionFailed(
                     "byte-level redaction pass made no progress while secrets were detected"
                         .to_owned(),
                 ));
             }
-            current = next;
+            current = Zeroizing::new(next);
             if !scan.more_detected {
                 completed = true;
                 break;
@@ -397,7 +522,7 @@ impl SecretScrubber {
             }
         }
 
-        Ok(current)
+        Ok(mem::take(&mut *current))
     }
 
     /// Recursively scrub secrets across all JSON object keys and string values through
@@ -443,7 +568,7 @@ impl SecretScrubber {
                 }
             }
             Value::Number(num) => {
-                let raw = num.to_string();
+                let raw = Zeroizing::new(num.to_string());
                 Ok(Value::String(Self::redact_whole_field_value(&raw)?))
             }
             Value::Array(items) => {
@@ -501,20 +626,13 @@ impl SecretScrubber {
         if rules.is_empty() {
             return Ok(String::new());
         }
-        let redacted_bytes =
-            redact_multi_whole_exec(&rules, secret.as_bytes()).map_err(map_kernel_error)?;
+        let redacted_bytes = redact_multi_whole_exec(rules.as_slice(), secret.as_bytes())
+            .map_err(map_kernel_error)?;
         String::from_utf8(redacted_bytes).map_err(|_| {
             ObserverError::RedactionFailed(
                 "redaction kernel produced non-UTF-8 output for sensitive field value".to_owned(),
             )
         })
-    }
-
-    fn compiled_explicit_rules(&self) -> Vec<LiteralRule> {
-        self.explicit_rules
-            .iter()
-            .map(|rule| LiteralRule::new(rule.pattern.to_vec(), rule.replacement.clone()))
-            .collect()
     }
 }
 
@@ -583,4 +701,238 @@ fn match_case_insensitive_prefix(haystack: &[char], needle_lower: &[char]) -> Op
         haystack_idx = haystack_idx.saturating_add(1);
     }
     Some(haystack_idx)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use serde_json::json;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::items::{ItemKind, ItemRole};
+
+    fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+
+    #[test]
+    fn explicit_secret_rules_borrow_zeroizing_storage_across_scrubs_and_wipe_on_drop() {
+        assert_zeroize_on_drop::<ZeroizingLiteralRules>();
+        assert_zeroize_on_drop::<SecretScrubber>();
+        assert!(mem::needs_drop::<ZeroizingLiteralRules>());
+        assert!(mem::needs_drop::<SecretScrubber>());
+
+        let short_secret = b"corp-explicit-secret";
+        let long_secret = b"corp-explicit-secret-extended-9999";
+        let extra_secret = b"another-tenant-key-5678";
+        let expected_total_bytes = short_secret.len() + long_secret.len() + extra_secret.len();
+
+        let mut scrubber = SecretScrubber::with_secrets([
+            short_secret.as_slice(),
+            long_secret.as_slice(),
+            extra_secret.as_slice(),
+        ])
+        .expect("register explicit secrets");
+
+        let wiped_on_drop = Arc::new(AtomicUsize::new(0));
+        scrubber.explicit_rules.verified_zero_bytes = Some(Arc::clone(&wiped_on_drop));
+
+        let backing_before: Vec<(*const u8, usize)> = scrubber
+            .explicit_rules
+            .as_slice()
+            .iter()
+            .map(|rule| (rule.pattern.as_ptr(), rule.pattern.len()))
+            .collect();
+        assert_eq!(backing_before.len(), 3);
+
+        // Repeated scrub passes across str, bytes, JSON, and ItemSpec must preserve full
+        // multi-literal longest-match semantics AND borrow compiled rules in place.
+        for _ in 0..4 {
+            let scrubbed_str = scrubber
+                .scrub_str(
+                    "a=corp-explicit-secret-extended-9999 b=corp-explicit-secret c=another-tenant-key-5678 https://alice:pa,ss@example.com/",
+                )
+                .expect("scrub_str");
+            assert_eq!(
+                scrubbed_str,
+                "a=[REDACTED] b=[REDACTED] c=[REDACTED] https://[REDACTED]@example.com/"
+            );
+
+            let mut raw = vec![0xff, 0xfe];
+            raw.extend_from_slice(long_secret);
+            raw.extend_from_slice(b" ");
+            raw.extend_from_slice(short_secret);
+            let scrubbed_bytes = scrubber.scrub_bytes(&raw).expect("scrub_bytes");
+            assert_eq!(scrubbed_bytes, b"\xff\xfe[REDACTED] [REDACTED]");
+
+            let scrubbed_json = scrubber
+                .scrub_json(&json!({
+                    "nested": ["corp-explicit-secret-extended-9999", "https://u:p;w@example.com/"]
+                }))
+                .expect("scrub_json");
+            assert_eq!(
+                scrubbed_json,
+                json!({
+                    "nested": ["[REDACTED]", "https://[REDACTED]@example.com/"]
+                })
+            );
+
+            let scrubbed_item = scrubber
+                .scrub_item(&ItemSpec {
+                    id: Uuid::from_u128(42),
+                    kind: ItemKind::Other,
+                    role: Some(ItemRole::Tool),
+                    payload: json!({"val": "corp-explicit-secret-extended-9999"}),
+                    text_path: Some("$.another-tenant-key-5678".to_owned()),
+                    text_override: Some("corp-explicit-secret".to_owned()),
+                    provider_item_id: None,
+                    created_at: "2026-01-01T00:00:00Z".to_owned(),
+                })
+                .expect("scrub_item");
+            assert_eq!(scrubbed_item.payload, json!({"val": "[REDACTED]"}));
+            assert_eq!(scrubbed_item.text_path.as_deref(), Some("$.[REDACTED]"));
+            assert_eq!(scrubbed_item.text_override.as_deref(), Some("[REDACTED]"));
+        }
+
+        let backing_after: Vec<(*const u8, usize)> = scrubber
+            .explicit_rules
+            .as_slice()
+            .iter()
+            .map(|rule| (rule.pattern.as_ptr(), rule.pattern.len()))
+            .collect();
+        assert_eq!(
+            backing_after, backing_before,
+            "compiled explicit rules must stay in place without recompilation across scrub passes"
+        );
+        assert_eq!(wiped_on_drop.load(Ordering::SeqCst), 0);
+
+        // Clone gets independent zeroizing storage; dropping the clone wipes only the clone.
+        let mut cloned = scrubber.clone();
+        let cloned_wiped = Arc::new(AtomicUsize::new(0));
+        cloned.explicit_rules.verified_zero_bytes = Some(Arc::clone(&cloned_wiped));
+        let cloned_backing: Vec<(*const u8, usize)> = cloned
+            .explicit_rules
+            .as_slice()
+            .iter()
+            .map(|rule| (rule.pattern.as_ptr(), rule.pattern.len()))
+            .collect();
+        assert_ne!(cloned_backing, backing_before);
+        assert_eq!(
+            cloned
+                .scrub_str("corp-explicit-secret-extended-9999")
+                .expect("cloned scrub"),
+            REDACTED_MARKER
+        );
+        drop(cloned);
+        assert_eq!(cloned_wiped.load(Ordering::SeqCst), expected_total_bytes);
+
+        // `clone_from` wipes prior explicit rules on the destination before replacing them.
+        let prior_secret = b"replaced-prior-secret-1234";
+        let mut target =
+            SecretScrubber::with_secrets([prior_secret.as_slice()]).expect("register prior");
+        let target_wiped = Arc::new(AtomicUsize::new(0));
+        target.explicit_rules.verified_zero_bytes = Some(Arc::clone(&target_wiped));
+        target.clone_from(&scrubber);
+        assert_eq!(target_wiped.load(Ordering::SeqCst), prior_secret.len());
+        assert_eq!(
+            target
+                .scrub_str("replaced-prior-secret-1234 corp-explicit-secret-extended-9999")
+                .expect("target scrub after clone_from"),
+            "replaced-prior-secret-1234 [REDACTED]"
+        );
+        drop(target);
+        assert_eq!(
+            target_wiped.load(Ordering::SeqCst),
+            prior_secret.len() + expected_total_bytes
+        );
+
+        // Original scrubber remains completely functional until dropped.
+        assert_eq!(
+            scrubber
+                .scrub_str("corp-explicit-secret-extended-9999")
+                .expect("original still scrubs"),
+            REDACTED_MARKER
+        );
+        drop(scrubber);
+        assert_eq!(wiped_on_drop.load(Ordering::SeqCst), expected_total_bytes);
+    }
+
+    #[test]
+    fn wipe_patterns_in_place_overwrites_same_backing_allocations_with_zeroes() {
+        let secret_one = b"in-place-wipe-secret-alpha";
+        let secret_two = b"in-place-wipe-secret-beta-99";
+        let mut scrubber =
+            SecretScrubber::with_secrets([secret_one.as_slice(), secret_two.as_slice()])
+                .expect("register secrets");
+
+        let before: Vec<(*const u8, usize)> = scrubber
+            .explicit_rules
+            .as_slice()
+            .iter()
+            .map(|rule| (rule.pattern.as_ptr(), rule.pattern.len()))
+            .collect();
+
+        scrubber.explicit_rules.wipe_patterns_in_place();
+
+        let after: Vec<(*const u8, usize)> = scrubber
+            .explicit_rules
+            .as_slice()
+            .iter()
+            .map(|rule| (rule.pattern.as_ptr(), rule.pattern.len()))
+            .collect();
+        assert_eq!(after, before);
+        for rule in scrubber.explicit_rules.as_slice() {
+            assert_ne!(rule.pattern.len(), 0);
+            assert!(
+                rule.pattern.iter().all(|&byte| byte == 0),
+                "every byte of compiled pattern allocation must be zeroed in place"
+            );
+        }
+
+        scrubber.zeroize();
+        assert_eq!(scrubber.explicit_rule_count(), 0);
+        // Built-in detectors remain active even after explicit secrets are zeroized.
+        assert_eq!(
+            scrubber
+                .scrub_str("in-place-wipe-secret-alpha https://alice:pa'ss@example.com/")
+                .expect("scrub after zeroize"),
+            "in-place-wipe-secret-alpha https://[REDACTED]@example.com/"
+        );
+    }
+
+    #[test]
+    fn builtin_extracted_rule_tables_wipe_secret_bytes_on_drop() {
+        let mut scan = extract_builtin_rules_str(
+            "https://alice:pa,ss;1@example.com/ and sk-proj-secretBuiltIn12345678",
+            MAX_REDACTION_RULES,
+        )
+        .expect("extract builtin rules");
+        assert_eq!(scan.rules.len(), 2);
+        let expected_bytes: usize = scan
+            .rules
+            .as_slice()
+            .iter()
+            .map(|rule| rule.pattern.len())
+            .sum();
+        assert!(expected_bytes > 30);
+
+        let wiped = Arc::new(AtomicUsize::new(0));
+        scan.rules.verified_zero_bytes = Some(Arc::clone(&wiped));
+        drop(scan);
+        assert_eq!(wiped.load(Ordering::SeqCst), expected_bytes);
+
+        let mut whole =
+            compile_whole_secret_rules("sensitive-field-value-9999", MAX_REDACTION_RULES)
+                .expect("compile whole secret");
+        let whole_wiped = Arc::new(AtomicUsize::new(0));
+        whole.verified_zero_bytes = Some(Arc::clone(&whole_wiped));
+        drop(whole);
+        assert_eq!(
+            whole_wiped.load(Ordering::SeqCst),
+            "sensitive-field-value-9999".len()
+        );
+    }
 }
